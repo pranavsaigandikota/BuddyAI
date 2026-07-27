@@ -1,7 +1,7 @@
-# Project Antigravity: Buddy AI
+# Project Buddy AI
 ### A Local Multimodal PC Assistant with East London Grit
 
-**Project Antigravity** is a high-performance, privacy-first PC assistant designed to live natively on your hardware. It blends state-of-the-art Multimodal LLMs, real-time spatial tracking, and zero-shot voice cloning to create an entity that doesn't just process commands—it observes, responds, and remembers.
+**Buddy AI** is a high-performance, privacy-first PC assistant designed to live natively on your hardware. It blends state-of-the-art Multimodal LLMs, real-time spatial tracking, and zero-shot voice cloning to create an entity that doesn't just process commands—it observes, responds, and remembers.
 
 ---
 
