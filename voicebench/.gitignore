@@ -1,0 +1,12 @@
+node_modules/
+.next/
+__pycache__/
+.pytest_cache/
+target/
+.env
+artifacts/
+benchmark-results/
+.terraform/
+*.tfstate*
+*.tfvars
+!example.tfvars

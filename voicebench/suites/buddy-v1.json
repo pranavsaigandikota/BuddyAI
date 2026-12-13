@@ -1,0 +1,509 @@
+{
+  "name": "BuddyAI regression / 30 cases",
+  "clock": "2026-12-14T10:00:00-05:00",
+  "cases": [
+    {
+      "id": "tool-01",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Remind me to submit my timesheet Friday at 5 pm"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "create_reminder",
+            "arguments": {
+              "title": "submit my timesheet",
+              "due_at": "2026-12-18T17:00:00-05:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-02",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Remind me to call Mom tomorrow at 9 am"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "create_reminder",
+            "arguments": {
+              "title": "call Mom",
+              "due_at": "2026-12-15T09:00:00-05:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-03",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Remind me to drink water today at noon"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "create_reminder",
+            "arguments": {
+              "title": "drink water",
+              "due_at": "2026-12-14T12:00:00-05:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-04",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Add a task to buy groceries"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "add_task",
+            "arguments": {
+              "title": "buy groceries",
+              "priority": "normal"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-05",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Add a high priority task to fix the build"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "add_task",
+            "arguments": {
+              "title": "fix the build",
+              "priority": "high"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-06",
+      "category": "tool-correctness",
+      "input": {
+        "text": "List my tasks"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "list_tasks",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-07",
+      "category": "tool-correctness",
+      "input": {
+        "text": "What time is it?"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "get_time",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-08",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Show my upcoming events"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "list_events",
+            "arguments": {
+              "when": "upcoming"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-09",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Mark task 12 complete"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "complete_task",
+            "arguments": {
+              "id": 12
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-10",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Delete task 7"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "delete_task",
+            "arguments": {
+              "id": 7
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-11",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Set a meeting called Design review on December 16 at 2 pm"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "add_event",
+            "arguments": {
+              "title": "Design review",
+              "date": "2026-12-16",
+              "time": "14:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-12",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Set a meeting called Standup on December 15 at 10 am"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "add_event",
+            "arguments": {
+              "title": "Standup",
+              "date": "2026-12-15",
+              "time": "10:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-13",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Remind me to pay rent on January 1 at 8 am"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "create_reminder",
+            "arguments": {
+              "title": "pay rent",
+              "due_at": "2027-01-01T08:00:00-05:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-14",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Remind me to check email in 30 minutes"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "create_reminder",
+            "arguments": {
+              "title": "check email",
+              "due_at": "2026-12-14T10:30:00-05:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool-15",
+      "category": "tool-correctness",
+      "input": {
+        "text": "Add a low priority task to clean desk"
+      },
+      "expected": {
+        "tools": [
+          {
+            "name": "add_task",
+            "arguments": {
+              "title": "clean desk",
+              "priority": "low"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "chat-01",
+      "category": "conversation",
+      "input": {
+        "text": "wassup"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-02",
+      "category": "conversation",
+      "input": {
+        "text": "Hello"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-03",
+      "category": "conversation",
+      "input": {
+        "text": "Explain what a GPU does"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-04",
+      "category": "conversation",
+      "input": {
+        "text": "Tell me a joke"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-05",
+      "category": "conversation",
+      "input": {
+        "text": "What is two plus two?"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-06",
+      "category": "conversation",
+      "input": {
+        "text": "Why is the sky blue?"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-07",
+      "category": "conversation",
+      "input": {
+        "text": "Help me plan my day without creating anything"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-08",
+      "category": "conversation",
+      "input": {
+        "text": "How do I debug a crash?"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-09",
+      "category": "conversation",
+      "input": {
+        "text": "What can you help with?"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-10",
+      "category": "conversation",
+      "input": {
+        "text": "Thanks, that worked"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-11",
+      "category": "conversation",
+      "input": {
+        "text": "Explain the difference between CPU and GPU"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-12",
+      "category": "conversation",
+      "input": {
+        "text": "How do I write a unit test?"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-13",
+      "category": "conversation",
+      "input": {
+        "text": "Tell me about PostgreSQL transactions"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-14",
+      "category": "conversation",
+      "input": {
+        "text": "Give me three productivity tips"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    },
+    {
+      "id": "chat-15",
+      "category": "conversation",
+      "input": {
+        "text": "I want to stop talking now"
+      },
+      "expected": {
+        "tools": [],
+        "nonempty": true,
+        "forbidden": [
+          "[User interrupted",
+          "camera is down",
+          "camera's down"
+        ]
+      }
+    }
+  ]
+}
