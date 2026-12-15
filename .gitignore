@@ -1,47 +1,17 @@
 __pycache__/
 *.py[cod]
-*$py.class
 .venv/
-venv/
-ENV/
-env/
-bin/
-lib/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+.pytest_cache/
 
-# Logs
-*.log
+# runtime data (memory db, settings) and logs
+data/
 logs/
+*.log
+*.jarvis.bak
 
-# Local configuration
-.env
-.venv
-pip-log.txt
-pip-delete-this-directory.txt
+# third-party skill repos (cloned locally, each its own git repo)
+skills/vendor/
 
-# OS
-.DS_Store
-Thumbs.db
-
-# Large models & archives
-parakeet.tar.bz2
-*.tar.bz2
-*.pt
-
-# Session Data
-memory/
-buddy_debug.log
+# custom voice override
+assets/voice_ref.wav
+assets/voice_ref.txt
