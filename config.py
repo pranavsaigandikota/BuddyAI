@@ -1,0 +1,204 @@
+"""Central configuration for JARVIS.
+
+Everything tunable lives here. Values can be overridden with environment
+variables prefixed ``JARVIS_`` (e.g. ``JARVIS_LLM_MODEL=gemma3:12b-it-qat``).
+Runtime toggles that the HUD changes (mic, camera, ...) persist separately in
+``data/settings.json`` via :mod:`core`.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ASSETS_DIR = ROOT / "assets"
+DATA_DIR = ROOT / "data"
+LOG_DIR = ROOT / "logs"
+for _d in (DATA_DIR, LOG_DIR):
+    _d.mkdir(exist_ok=True)
+
+
+def _env(name: str, default):
+    raw = os.environ.get(f"JARVIS_{name}")
+    if raw is None:
+        return default
+    if isinstance(default, bool):
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return type(default)(raw)
+
+
+# ---------------------------------------------------------------------------
+# VRAM plan (RTX 4070 Ti SUPER, 16 GB) - everything stays resident, no swapping
+#   Ollama VLM (qwen3-vl 8B Q4_K_M + vision tower, 8k ctx, q8_0 KV)  ~ 7.5-9.0 GB
+#   F5-TTS v1 base + Vocos (fp16)                                     ~ 1.5-2.8 GB
+#   faster-whisper distil-large-v3 (int8_float16)                     ~ 1.0-1.2 GB
+#   nomic-embed-text (Ollama)                                         ~ 0.3-0.5 GB
+#   Silero VAD + openWakeWord                                         CPU (onnxruntime)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    host: str = _env("OLLAMA_HOST", "http://127.0.0.1:11434")
+    # Instruct only: the plain "qwen3-vl:8b" tag is the thinking variant (slow <think> monologue).
+    model: str = _env("LLM_MODEL", "qwen3-vl:8b-instruct")
+    fallback_models: tuple[str, ...] = ()
+    embed_model: str = _env("EMBED_MODEL", "nomic-embed-text")
+    keep_alive: int = -1  # never unload
+    num_ctx: int = _env("NUM_CTX", 8192)
+    # Server-side flags; these must be set in the environment of `ollama serve`
+    # (run scripts/setup_ollama.ps1 once). Listed here for documentation/diagnostics.
+    server_env: dict = field(default_factory=lambda: {
+        "OLLAMA_FLASH_ATTENTION": "1",
+        "OLLAMA_KV_CACHE_TYPE": "q8_0",
+        "OLLAMA_KEEP_ALIVE": "-1",
+        "OLLAMA_MAX_LOADED_MODELS": "2",
+    })
+    # Generation (spoken, concise)
+    temperature: float = 0.7
+    top_p: float = 0.9
+    repeat_penalty: float = 1.15
+    frequency_penalty: float = 0.4
+    max_tokens: int = _env("MAX_TOKENS", 260)
+    request_timeout_s: float = 90.0
+
+
+@dataclass(frozen=True)
+class AntiLoopConfig:
+    history_turns: int = 10              # user+assistant pairs kept
+    similarity_threshold: float = 0.75   # re-sample above this
+    max_resamples: int = 1
+    max_tool_calls_per_turn: int = 3
+    tool_result_max_chars: int = 1800
+
+
+@dataclass(frozen=True)
+class PerceptionConfig:
+    # Camera
+    camera_index: int = _env("CAMERA_INDEX", 0)
+    camera_size: tuple[int, int] = (640, 480)
+    camera_jpeg_quality: int = 80
+    camera_motion_threshold: float = 12.0     # mean abs diff (0-255) on 64x48 gray
+    camera_away_after_s: float = 25.0
+    # Gestures: wave at the camera -> JARVIS checks in; coming back after a long break -> short greeting
+    wave_enabled: bool = _env("WAVE", True)
+    wave_cooldown_s: float = 20.0
+    wave_confirm_with_vlm: bool = True        # one tiny yes/no VLM check to avoid false triggers
+    greet_after_away_s: float = _env("GREET_AFTER_AWAY_S", 900.0)  # 0 disables
+    # Screen
+    screen_poll_s: float = 1.5
+    screen_hash_threshold: int = 10           # phash hamming distance = "meaningful change"
+    screen_capture_max_side: int = 1280       # what the VLM sees
+    breadcrumb_len: int = 5
+    window_dwell_s: float = 2.5               # ignore alt-tab flicker shorter than this
+    # Ambient (background) VLM descriptions - throttled, only while idle
+    ambient_enabled: bool = _env("AMBIENT", True)
+    ambient_idle_s: float = 20.0
+    ambient_screen_every_s: float = 75.0
+    ambient_camera_every_s: float = 120.0
+
+
+@dataclass(frozen=True)
+class AudioConfig:
+    sample_rate: int = 16000
+    frame_samples: int = 512                  # 32 ms, Silero VAD native frame
+    input_device: int | None = None if os.environ.get("JARVIS_MIC") is None else int(os.environ["JARVIS_MIC"])
+    output_device: int | None = None if os.environ.get("JARVIS_SPEAKER") is None else int(os.environ["JARVIS_SPEAKER"])
+    # Wake word
+    wake_model: str = "hey_jarvis"
+    wake_threshold: float = 0.5
+    follow_up_window_s: float = 7.0           # talk again without wake word right after a reply
+    # VAD / endpointing
+    vad_threshold: float = 0.5
+    speech_pad_ms: int = 300
+    end_silence_ms: int = 650
+    max_utterance_s: float = 25.0
+    no_speech_timeout_s: float = 5.0
+    # Barge-in while JARVIS talks (no echo canceller: be stricter than normal VAD)
+    barge_in_vad: float = 0.9
+    barge_in_ms: int = 320
+    barge_in_echo_ratio: float = 2.5          # mic RMS must exceed learned echo level * ratio
+    # Off by default: on speakers the mic hears JARVIS itself. Turn on (JARVIS_BARGE_IN_VOICE=1) with a headset.
+    barge_in_by_voice: bool = _env("BARGE_IN_VOICE", False)
+    wake_threshold_while_speaking: float = 0.8
+    post_speech_deaf_s: float = 0.6           # let room echo die out before listening again
+    self_echo_similarity: float = 0.6         # drop transcripts that match what JARVIS just said
+    # STT
+    stt_model: str = _env("STT_MODEL", "distil-large-v3")
+    stt_device: str = "cuda"
+    stt_compute_type: str = "int8_float16"
+    stt_language: str = "en"
+
+
+@dataclass(frozen=True)
+class VoiceConfig:
+    engine: str = _env("TTS_ENGINE", "f5")    # "f5" | "sapi"
+    voice: str = _env("VOICE", "butcher")      # default for settings.voice; assets/voices/<voice>.wav + .txt
+    f5_model: str = "F5TTS_v1_Base"
+    nfe_step: int = _env("TTS_NFE", 16)       # 16 = fast, 32 = best quality
+    cfg_strength: float = 2.0
+    speed: float = 1.0
+    output_rate: int = 24000
+
+    @staticmethod
+    def available() -> list[str]:
+        return sorted(p.stem for p in (ASSETS_DIR / "voices").glob("*.wav") if p.with_suffix(".txt").exists())
+
+    def ref_wav(self, name: str) -> Path:
+        custom = ASSETS_DIR / "voice_ref.wav"
+        if custom.exists():
+            return custom
+        path = ASSETS_DIR / "voices" / f"{name}.wav"
+        return path if path.exists() else ASSETS_DIR / "voices" / f"{self.voice}.wav"
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    db_path: Path = DATA_DIR / "memory.db"
+    top_k: int = 3
+    min_similarity: float = 0.50
+    duplicate_similarity: float = 0.92
+    supersede_similarity: float = 0.78
+    extractor_enabled: bool = True
+    categories: tuple[str, ...] = (
+        "project", "tech_stack", "coding_style", "hardware", "workflow", "preference", "personal", "other",
+    )
+
+
+@dataclass(frozen=True)
+class ActionsConfig:
+    shell_timeout_s: float = 25.0
+    # Files JARVIS may write to (reads are allowed anywhere the user can read).
+    write_roots: tuple[Path, ...] = (
+        Path.home() / "Documents", Path.home() / "Desktop", Path.home() / "Downloads",
+        Path.home() / "source", Path.home() / "projects", Path.home() / "dev",
+    )
+    # Where to look for a file that is open in an editor (title only shows its name).
+    project_roots: tuple[Path, ...] = (Path.home() / "Documents", Path.home() / "source", Path.home() / "projects", Path.home() / "Desktop")
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    """Computer-use agent (computer_use.py)."""
+    max_steps: int = _env("AGENT_MAX_STEPS", 25)
+    web_max_steps: int = _env("AGENT_WEB_MAX_STEPS", 25)
+    max_parallel_tasks: int = 4           # sub-agents per request (Ollama serves 3 at once: OLLAMA_NUM_PARALLEL)
+    log_steps: int = 8                    # recent steps shown to the model each turn
+    screenshot_max_side: int = 1280
+    change_min_pixels: int = 25           # changed pixels (480x270 grayscale) that count as "the screen changed"
+    glide_ms: int = 260                   # ghost-cursor travel animation
+    user_busy_timeout_s: float = 15.0     # user keeps using mouse/keyboard this long -> stop the task
+    prefer_accessibility_clicks: bool = _env("AGENT_UIA", True)  # click via UI Automation, real mouse untouched
+
+
+LLM = LLMConfig()
+AGENT = AgentConfig()
+ANTILOOP = AntiLoopConfig()
+PERCEPTION = PerceptionConfig()
+AUDIO = AudioConfig()
+VOICE = VoiceConfig()
+MEMORY = MemoryConfig()
+ACTIONS = ActionsConfig()
+
+ASSISTANT_NAME = "JARVIS"

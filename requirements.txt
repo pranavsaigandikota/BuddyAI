@@ -1,0 +1,48 @@
+# JARVIS - local multimodal desktop co-pilot (Windows, Python 3.11, CUDA 12.4)
+# Install:  uv pip install -r requirements.txt --native-tls --index-strategy unsafe-best-match
+# (or)      pip install -r requirements.txt
+--extra-index-url https://download.pytorch.org/whl/cu124
+
+# GPU runtime (bundles cuDNN 9 + cuBLAS 12, which faster-whisper/CTranslate2 also load)
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
+
+# LLM / VLM: Ollama is called over its native REST API (keep_alive, repeat_penalty, images, tools)
+httpx>=0.27
+truststore>=0.10   # use the Windows certificate store (TLS-inspecting antivirus)
+
+# Speech in
+faster-whisper>=1.1.1
+silero-vad>=5.1.2
+openwakeword>=0.6.0
+onnxruntime>=1.20
+sounddevice>=0.5
+soundfile>=0.12
+
+# Speech out (zero-shot voice cloning)
+f5-tts>=1.1.0
+
+# Perception
+opencv-contrib-python>=4.10,<5   # contrib (mediapipe needs it); 5.x dropped CascadeClassifier
+mediapipe>=0.10   # hand gestures
+mss>=9.0
+imagehash>=4.3
+pillow>=10.4
+
+# PC control
+pywin32>=308
+psutil>=6.0
+pyautogui>=0.9.54
+uiautomation>=2.0.29   # click controls without moving the user's mouse
+comtypes>=1.4
+playwright>=1.50       # background agent browsers (drives the installed Brave, no browser download needed)
+
+# Personal files
+pypdf>=5.0
+python-docx>=1.1
+
+# Memory: SQLite (stdlib) + numpy cosine search over Ollama nomic-embed-text vectors
+numpy>=1.26,<2.3
+
+# HUD
+PyQt6>=6.7
