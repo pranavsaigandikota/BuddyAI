@@ -1,0 +1,558 @@
+"""Low-latency voice I/O.
+
+Input:  mic (16 kHz, 32 ms frames) -> openWakeWord "hey jarvis" + Silero VAD (CPU/ONNX)
+        -> endpointing -> faster-whisper distil-large-v3 (CUDA int8_float16).
+Output: sentence queue -> F5-TTS zero-shot clone (reference cached on GPU once)
+        -> callback-driven playback that can be cut instantly (barge-in / Stop button).
+
+Barge-in without an echo canceller: while JARVIS talks we learn how loud its own
+voice is in the mic (echo coupling) and only treat speech as an interruption when the
+mic is clearly louder than that echo *and* VAD is confident for ~260 ms. Saying the
+wake word always interrupts.
+"""
+from __future__ import annotations
+
+import difflib
+import logging
+import queue
+import re
+import threading
+import time
+from collections import deque
+from typing import Callable
+
+import numpy as np
+import sounddevice as sd
+
+from config import AUDIO, VOICE
+from core import Status, bus, settings, state
+
+log = logging.getLogger("jarvis.audio")
+
+WAKE_PREFIX = re.compile(r"^\s*((hey|hi|ok|okay|yo)[\s,]+)?jarvis[\s,.!?:;-]*", re.I)
+HALLUCINATIONS = {
+    "", "you", "thank you", "thanks for watching", "bye", "okay", "thank you for watching",
+    "subtitles by the amara.org community",
+}
+_VOICE_SWITCH = object()
+
+
+# ============================================================================ text-to-speech
+def clean_for_speech(text: str) -> str:
+    text = re.sub(r"```.*?```", " I've put the code in the panel. ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"https?://\S+", "a link", text)
+    text = re.sub(r"[*_#>|~]+", "", text)
+    text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)
+    text = text.replace("&", " and ").replace("->", " to ").replace("=>", " to ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+class F5Voice:
+    """F5-TTS with the speaker reference preprocessed and pinned on the GPU."""
+
+    rate = 24000
+
+    def __init__(self) -> None:
+        import torch
+        import torchaudio
+        from f5_tts.api import F5TTS
+        from f5_tts.infer.utils_infer import chunk_text, hop_length, preprocess_ref_audio_text, target_rms, target_sample_rate
+        from f5_tts.model.utils import convert_char_to_pinyin
+
+        self.torch = torch
+        self._pinyin = convert_char_to_pinyin
+        self._chunk = chunk_text
+        self.hop = hop_length
+        self._torchaudio = torchaudio
+        self._preprocess = preprocess_ref_audio_text
+        self.target_rms, self.target_sr = target_rms, target_sample_rate
+        t0 = time.perf_counter()
+        api = F5TTS(model=VOICE.f5_model, device="cuda")
+        self.model, self.vocoder = api.ema_model, api.vocoder
+        self.voice = ""
+        self.load_ref(settings.voice)
+        self.synth("Systems online.")  # compile kernels / warm cuDNN
+        log.info("F5-TTS ready (%s) in %.1fs", self.voice, time.perf_counter() - t0)
+
+    def load_ref(self, name: str) -> None:
+        wav = VOICE.ref_wav(name)
+        txt = wav.with_suffix(".txt")
+        ref_txt = txt.read_text(encoding="utf-8").strip() if txt.exists() else ""
+        if not ref_txt:
+            raise RuntimeError(f"Missing transcript {txt} (F5 needs the exact words spoken in the reference)")
+        ref_file, ref_text = self._preprocess(str(wav), ref_txt, show_info=lambda *_: None)
+        audio, sr = self._torchaudio.load(ref_file)
+        if audio.shape[0] > 1:
+            audio = audio.mean(0, keepdim=True)
+        ref_rms = float(self.torch.sqrt(self.torch.mean(audio**2)))
+        if ref_rms < self.target_rms:
+            audio = audio * self.target_rms / ref_rms
+        if sr != self.target_sr:
+            audio = self._torchaudio.transforms.Resample(sr, self.target_sr)(audio)
+        cond = audio.to("cuda")
+        ref_dur = cond.shape[-1] / self.target_sr
+        # synth() reads these together; the Speaker only calls load_ref from the synth thread.
+        self.ref_text, self.ref_rms, self.cond = ref_text, ref_rms, cond
+        self.ref_len = cond.shape[-1] // self.hop
+        self.max_chars = max(60, int(len(ref_text.encode()) / ref_dur * (22 - ref_dur) * VOICE.speed))
+        self.voice = wav.stem
+        log.info("voice reference: %s (%.1fs)", wav.name, ref_dur)
+
+    def synth(self, text: str) -> np.ndarray:
+        torch = self.torch
+        out = []
+        for piece in self._chunk(text, max_chars=self.max_chars):
+            gen_len = len(piece.encode())
+            ref_tlen = len(self.ref_text.encode())
+            duration = self.ref_len + int(self.ref_len / ref_tlen * gen_len / VOICE.speed)
+            with torch.inference_mode():
+                mel, _ = self.model.sample(
+                    cond=self.cond,
+                    text=self._pinyin([self.ref_text + piece]),
+                    duration=duration,
+                    steps=VOICE.nfe_step,
+                    cfg_strength=VOICE.cfg_strength,
+                    sway_sampling_coef=-1,
+                )
+                mel = mel.to(torch.float32)[:, self.ref_len :, :].permute(0, 2, 1)
+                wav = self.vocoder.decode(mel)
+                if self.ref_rms < self.target_rms:
+                    wav = wav * self.ref_rms / self.target_rms
+            out.append(wav.squeeze().float().cpu().numpy())
+        return np.concatenate(out) if out else np.zeros(0, np.float32)
+
+
+class SapiVoice:
+    """Windows built-in voice. Fallback when F5 can't load; rendered to memory so playback is shared."""
+
+    rate = 24000
+
+    def __init__(self) -> None:
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        self.voice = win32com.client.Dispatch("SAPI.SpVoice")
+        for tok in self.voice.GetVoices():
+            if "David" in tok.GetDescription() or "George" in tok.GetDescription():
+                self.voice.Voice = tok
+                break
+        self._wc = win32com.client
+
+    def synth(self, text: str) -> np.ndarray:
+        stream = self._wc.Dispatch("SAPI.SpMemoryStream")
+        stream.Format.Type = 22  # SAFT24kHz16BitMono
+        self.voice.AudioOutputStream = stream
+        self.voice.Speak(text)
+        data = np.frombuffer(bytes(stream.GetData()), dtype=np.int16).astype(np.float32) / 32768.0
+        return data
+
+
+class Speaker:
+    """Sentence queue -> synth thread -> callback playback. ``stop()`` is instant."""
+
+    def __init__(self) -> None:
+        self.engine = None
+        self.engine_name = "none"
+        self._text_q: queue.Queue = queue.Queue()
+        self._chunks: deque[np.ndarray] = deque()
+        self._chunk_pos = 0
+        self._lock = threading.Lock()
+        self.turn = 0
+        self._open_turns: set[int] = set()
+        self._pending = 0
+        self.playing = False
+        self.playback_rms = 0.0
+        self._stream: sd.OutputStream | None = None
+        self.ready = threading.Event()
+        self._fx = np.zeros(0, np.float32)       # chimes: mixed in, never count as "speaking"
+        self.recent_spoken: deque[tuple[float, str]] = deque(maxlen=12)
+        self.last_audio_end = 0.0
+
+    # ---------------------------------------------------------------- setup
+    def load(self) -> None:
+        if VOICE.engine == "f5":
+            try:
+                bus.emit("boot", "Loading cloned voice (F5-TTS)...")
+                self.engine, self.engine_name = F5Voice(), "f5"
+            except Exception as e:
+                log.exception("F5-TTS failed, falling back to Windows SAPI: %s", e)
+                bus.emit("toast", f"Cloned voice failed to load ({e}); using Windows voice.")
+        if self.engine is None:
+            self.engine, self.engine_name = SapiVoice(), "sapi"
+        self._stream = sd.OutputStream(
+            samplerate=24000, channels=1, dtype="float32", blocksize=480, callback=self._callback,
+            device=AUDIO.output_device,
+        )
+        self._stream.start()
+        threading.Thread(target=self._synth_loop, name="tts", daemon=True).start()
+        bus.on("setting:voice", lambda name: self._text_q.put((_VOICE_SWITCH, name)))
+        self.ready.set()
+
+    # ---------------------------------------------------------------- API
+    def begin_turn(self) -> int:
+        with self._lock:
+            self.turn += 1
+            self._open_turns.add(self.turn)
+            return self.turn
+
+    def say(self, text: str, turn: int) -> None:
+        text = clean_for_speech(text)
+        if not text or not settings.tts_enabled or turn != self.turn:
+            return
+        with self._lock:
+            self._pending += 1
+            self.recent_spoken.append((time.time(), text))
+        self._text_q.put((turn, text))
+
+    def end_turn(self, turn: int) -> None:
+        with self._lock:
+            self._open_turns.discard(turn)
+        self._maybe_done()
+
+    def stop(self) -> None:
+        """Cut speech now and drop everything queued."""
+        with self._lock:
+            self.turn += 1
+            self._open_turns.clear()
+            self._chunks.clear()
+            self._chunk_pos = 0
+            self._pending = 0
+            while not self._text_q.empty():
+                try:
+                    self._text_q.get_nowait()
+                except queue.Empty:
+                    break
+        if self.playing:
+            self.playing = False
+            bus.emit("speech_stopped", None)
+
+    @property
+    def busy(self) -> bool:
+        return self.playing or self._pending > 0 or bool(self._open_turns) or bool(self._chunks)
+
+    def play_fx(self, wave: np.ndarray) -> None:
+        """Mix a UI sound into the output; overlapping sounds are summed."""
+        with self._lock:
+            if self._fx.size < wave.size:
+                self._fx = np.pad(self._fx, (0, wave.size - self._fx.size))
+            self._fx = self._fx.copy()
+            self._fx[: wave.size] += wave
+
+    # ---------------------------------------------------------------- internals
+    def _synth_loop(self) -> None:
+        while True:
+            turn, text = self._text_q.get()
+            if turn is _VOICE_SWITCH:
+                if hasattr(self.engine, "load_ref"):
+                    try:
+                        self.engine.load_ref(text)
+                        bus.emit("toast", f"Voice: {text}")
+                    except Exception as e:
+                        log.exception("voice switch failed")
+                        bus.emit("toast", f"Couldn't load voice '{text}': {e}")
+                continue
+            if turn != self.turn:
+                continue
+            t0 = time.perf_counter()
+            try:
+                wav = self.engine.synth(text)
+            except Exception:
+                log.exception("TTS synth failed for %r", text[:60])
+                wav = np.zeros(0, np.float32)
+            log.debug("tts %.0f ms for %d chars", (time.perf_counter() - t0) * 1000, len(text))
+            with self._lock:
+                self._pending = max(0, self._pending - 1)
+                if turn == self.turn and wav.size:
+                    self._chunks.append(np.clip(wav, -1, 1).astype(np.float32))
+                    self._chunks.append(np.zeros(int(24000 * 0.12), np.float32))
+            self._maybe_done()
+
+    def _callback(self, outdata, frames, _time, _status) -> None:
+        out = outdata[:, 0]
+        out.fill(0)
+        filled = 0
+        with self._lock:
+            while filled < frames and self._chunks:
+                chunk = self._chunks[0]
+                take = min(frames - filled, chunk.size - self._chunk_pos)
+                out[filled : filled + take] = chunk[self._chunk_pos : self._chunk_pos + take]
+                filled += take
+                self._chunk_pos += take
+                if self._chunk_pos >= chunk.size:
+                    self._chunks.popleft()
+                    self._chunk_pos = 0
+            has_more = bool(self._chunks)
+            if self._fx.size:
+                n = min(frames, self._fx.size)
+                out[:n] += self._fx[:n]
+                self._fx = self._fx[n:]
+        self.playback_rms = float(np.sqrt(np.mean(out**2))) if filled else 0.0
+        if filled and not self.playing:
+            self.playing = True
+            bus.emit("speech_started", None)
+        elif not filled and not has_more and self.playing:
+            self.playing = False
+            self.last_audio_end = time.time()
+            threading.Thread(target=self._maybe_done, daemon=True).start()
+
+    def _maybe_done(self) -> None:
+        if not self.busy:
+            bus.emit("speech_done", None)
+
+
+# ============================================================================ speech input
+class Listener(threading.Thread):
+    """Mic -> wake word / VAD state machine -> STT -> ``on_utterance(text)``."""
+
+    def __init__(self, speaker: Speaker, on_utterance: Callable[[str], None]) -> None:
+        super().__init__(name="listener", daemon=True)
+        self.speaker = speaker
+        self.on_utterance = on_utterance
+        self._frames: queue.Queue[np.ndarray] = queue.Queue(maxsize=400)
+        self._stream: sd.InputStream | None = None
+        self.ready = threading.Event()
+        self.mode = "idle"            # idle | armed | recording
+        self.armed_by = "wake"
+        self.armed_until = 0.0
+        self.follow_up_until = 0.0
+        self.echo_coupling = 1.5            # conservative until learned from real playback
+        self._echo_ratios: deque[float] = deque(maxlen=400)
+        self.pb_env = 0.0
+        self.level = 0.0
+        self._stt_q: queue.Queue = queue.Queue()
+        bus.on("setting:mic_enabled", self._on_mic_toggle)
+        bus.on("speech_done", lambda _: self._open_follow_up())
+
+    # ---------------------------------------------------------------- setup
+    def load(self) -> None:
+        import torch  # noqa: F401  (loads cuDNN/cuBLAS DLLs that CTranslate2 needs)
+        from faster_whisper import WhisperModel
+        from openwakeword.model import Model as WakeModel
+        from silero_vad import load_silero_vad
+
+        bus.emit("boot", "Loading ears (wake word, VAD, Whisper)...")
+        t0 = time.perf_counter()
+        self.vad = load_silero_vad(onnx=True)
+        self.torch = torch
+        self.wake = WakeModel(wakeword_models=[AUDIO.wake_model], inference_framework="onnx")
+        self.stt = WhisperModel(AUDIO.stt_model, device=AUDIO.stt_device, compute_type=AUDIO.stt_compute_type)
+        list(self.stt.transcribe(np.zeros(16000, np.float32), language=AUDIO.stt_language, beam_size=1)[0])
+        log.info("speech input ready in %.1fs", time.perf_counter() - t0)
+        threading.Thread(target=self._stt_loop, name="stt", daemon=True).start()
+        self.ready.set()
+
+    def _on_mic_toggle(self, enabled: bool) -> None:
+        if enabled:
+            self._open_stream()
+        else:
+            self._close_stream()
+            self.mode = "idle"
+            if state.status in (Status.LISTENING, Status.IDLE):
+                state.set_status(Status.IDLE, "mic muted")
+
+    def _open_stream(self) -> None:
+        if self._stream is not None:
+            return
+        try:
+            self._stream = sd.InputStream(
+                samplerate=AUDIO.sample_rate, channels=1, dtype="float32", blocksize=AUDIO.frame_samples,
+                callback=self._callback, device=AUDIO.input_device,
+            )
+            self._stream.start()
+            log.info("microphone open")
+        except Exception as e:
+            self._stream = None
+            log.error("microphone failed: %s", e)
+            bus.emit("toast", f"Microphone unavailable: {e}")
+
+    def _close_stream(self) -> None:
+        s, self._stream = self._stream, None
+        if s is not None:
+            s.stop()
+            s.close()
+            log.info("microphone closed")
+
+    def _callback(self, indata, frames, _t, _status) -> None:
+        try:
+            self._frames.put_nowait(indata[:, 0].copy())
+        except queue.Full:
+            pass
+
+    # ---------------------------------------------------------------- state machine
+    def arm(self, seconds: float | None = None, by: str = "wake") -> None:
+        """Listen for a command without the wake word (wake / push-to-talk / follow-up)."""
+        self.armed_by = by
+        self.mode = "armed"
+        self.armed_until = time.time() + (seconds or AUDIO.no_speech_timeout_s)
+        state.set_status(Status.LISTENING)
+
+    def _open_follow_up(self) -> None:
+        if settings.mic_enabled and self.mode != "recording":
+            self.follow_up_until = time.time() + AUDIO.follow_up_window_s
+            self.arm(AUDIO.follow_up_window_s, by="follow_up")
+            if self.speaker.last_audio_end and time.time() - self.speaker.last_audio_end < 2:
+                bus.emit("follow_up_open", None)
+
+    def run(self) -> None:
+        self.ready.wait()
+        if settings.mic_enabled:
+            self._open_stream()
+        pad_frames = max(1, AUDIO.speech_pad_ms * AUDIO.sample_rate // 1000 // AUDIO.frame_samples)
+        preroll: deque[np.ndarray] = deque(maxlen=pad_frames)
+        wake_buf = np.zeros(0, np.int16)
+        rec: list[np.ndarray] = []
+        silence_ms = speech_ms = 0.0
+        barge_ms = 0.0
+        frame_ms = AUDIO.frame_samples * 1000 / AUDIO.sample_rate
+
+        while True:
+            frame = self._frames.get()
+            now = time.time()
+            rms = float(np.sqrt(np.mean(frame**2)))
+            self.level = 0.8 * self.level + 0.2 * rms
+            prob = float(self.vad(self.torch.from_numpy(frame), AUDIO.sample_rate).item())
+            # Half-duplex: while JARVIS is generating/speaking (and briefly after) the mic is not
+            # treated as user speech, so its own voice can never become a command.
+            talking = self.speaker.busy
+            deaf = talking or (now - self.speaker.last_audio_end) < AUDIO.post_speech_deaf_s
+
+            # --- wake word (always running; the reliable way to interrupt)
+            wake_buf = np.concatenate([wake_buf, (frame * 32767).astype(np.int16)])
+            woke = False
+            threshold = AUDIO.wake_threshold_while_speaking if talking else AUDIO.wake_threshold
+            while wake_buf.size >= 1280:
+                chunk, wake_buf = wake_buf[:1280], wake_buf[1280:]
+                score = self.wake.predict(chunk).get(AUDIO.wake_model, 0.0)
+                if score >= threshold:
+                    woke = True
+            if woke and self.mode != "recording":
+                self.wake.reset()
+                if talking:
+                    self.speaker.stop()
+                    bus.emit("barge_in", "wake")
+                bus.emit("wake", None)
+                self.arm()
+                preroll.clear()
+                continue
+
+            if deaf and self.mode != "recording" and not self.speaker.playing:
+                preroll.clear()
+                barge_ms = 0.0
+                continue
+
+            # --- optional barge-in by voice while JARVIS is talking (headset users)
+            if self.speaker.playing and self.mode != "recording":
+                if not AUDIO.barge_in_by_voice:
+                    preroll.clear()
+                    continue
+                self.pb_env = max(self.speaker.playback_rms, self.pb_env * 0.85)
+                if self.pb_env > 0.003:
+                    self._echo_ratios.append(rms / self.pb_env)
+                if len(self._echo_ratios) >= 20:
+                    self.echo_coupling = float(np.percentile(self._echo_ratios, 80))
+                loud = rms > max(0.02, AUDIO.barge_in_echo_ratio * self.echo_coupling * self.pb_env)
+                barge_ms = barge_ms + frame_ms if (prob >= AUDIO.barge_in_vad and loud) else 0.0
+                preroll.append(frame)
+                if barge_ms >= AUDIO.barge_in_ms:
+                    log.info("barge-in (voice)")
+                    self.speaker.stop()
+                    bus.emit("barge_in", "voice")
+                    rec, speech_ms, silence_ms, barge_ms = list(preroll), barge_ms, 0.0, 0.0
+                    for _ in range(min(len(self._echo_ratios), 12)):
+                        self._echo_ratios.pop()  # the user's own voice isn't echo
+                    self.mode = "recording"
+                    state.set_status(Status.LISTENING)
+                continue
+            barge_ms = 0.0
+
+            listening_open = (not settings.wake_word_required) or self.mode == "armed"
+            if self.mode == "armed" and now > self.armed_until and settings.wake_word_required:
+                self.mode = "idle"
+                if state.status == Status.LISTENING:
+                    state.set_status(Status.IDLE)
+                    if self.armed_by != "follow_up":
+                        bus.emit("listen_timeout", None)
+                listening_open = False
+
+            if self.mode != "recording":
+                preroll.append(frame)
+                if listening_open and prob >= AUDIO.vad_threshold:
+                    self.mode = "recording"
+                    rec, speech_ms, silence_ms = list(preroll), frame_ms, 0.0
+                    state.set_status(Status.LISTENING)
+                continue
+
+            # --- recording
+            rec.append(frame)
+            if prob >= AUDIO.vad_threshold - 0.15:
+                speech_ms += frame_ms
+                silence_ms = 0.0
+            else:
+                silence_ms += frame_ms
+            total_s = len(rec) * frame_ms / 1000
+            if silence_ms >= AUDIO.end_silence_ms or total_s >= AUDIO.max_utterance_s:
+                self.mode = "idle" if settings.wake_word_required else "armed"
+                self.armed_until = now + AUDIO.no_speech_timeout_s
+                self.vad.reset_states()
+                preroll.clear()
+                if speech_ms >= 250:
+                    self._stt_q.put(np.concatenate(rec))
+                    state.set_status(Status.TRANSCRIBING)
+                else:
+                    state.set_status(Status.IDLE)
+                rec = []
+
+    # ---------------------------------------------------------------- STT
+    def _stt_loop(self) -> None:
+        while True:
+            audio = self._stt_q.get()
+            t0 = time.perf_counter()
+            try:
+                segments, _info = self.stt.transcribe(
+                    audio, language=AUDIO.stt_language, beam_size=1, vad_filter=False, without_timestamps=True,
+                    condition_on_previous_text=False, initial_prompt="Jarvis,",
+                )
+                segs = [s for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
+                text = " ".join(s.text.strip() for s in segs).strip()
+                doubtful = not segs or max(s.no_speech_prob for s in segs) > 0.3 or min(s.avg_logprob for s in segs) < -0.8
+            except Exception:
+                log.exception("transcription failed")
+                text, doubtful = "", True
+            text = WAKE_PREFIX.sub("", text).strip()
+            log.info("stt %.0f ms (%.1fs audio): %r", (time.perf_counter() - t0) * 1000, audio.size / 16000, text)
+            # Whisper invents "Thank you." etc. from noise; only trust those phrases when it is confident.
+            hallucination = text.lower().strip(" .!?") in HALLUCINATIONS and doubtful
+            if hallucination or len(text) < 2 or self._is_self_echo(text):
+                if state.status == Status.TRANSCRIBING:
+                    state.set_status(Status.IDLE)
+                continue
+            self.on_utterance(text)
+
+    def _is_self_echo(self, heard: str) -> bool:
+        """True if the transcript is (mostly) something JARVIS itself just said."""
+        norm = lambda s: re.sub(r"[^a-z0-9 ]+", "", s.lower()).strip()
+        h = norm(heard)
+        if len(h) < 4:
+            return False
+        recent = [norm(t) for ts, t in list(self.speaker.recent_spoken) if time.time() - ts < 30]
+        if not recent:
+            return False
+        joined = " ".join(recent)
+        best = max(difflib.SequenceMatcher(None, h, r).ratio() for r in recent)
+        if h in joined or best >= AUDIO.self_echo_similarity:
+            log.info("ignored self-echo: %r (similarity %.2f)", heard, best)
+            return True
+        return False
+
+
+class AudioIO:
+    def __init__(self, on_utterance: Callable[[str], None]) -> None:
+        self.speaker = Speaker()
+        self.listener = Listener(self.speaker, on_utterance)
+
+    def load(self) -> None:
+        self.listener.load()
+        self.speaker.load()
+        self.listener.start()
