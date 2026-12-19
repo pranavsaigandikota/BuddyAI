@@ -6,6 +6,7 @@ All of these run in the agents' own browser profile (signed in once by the user)
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
 APPS: dict[str, dict] = {
     "gmail": {
@@ -41,8 +42,9 @@ APPS: dict[str, dict] = {
         "host": r"youtube\.com",
         "url": "https://www.youtube.com",
         "plan": "YouTube: search https://www.youtube.com/results?search_query=<words>, subscriptions https://www.youtube.com/feed/subscriptions",
-        "tips": "Search with https://www.youtube.com/results?search_query=<words>. A video's title, channel, views and "
-                "date are under the player; read_page gets the description. Don't like, subscribe or comment.",
+        "tips": "Search with https://www.youtube.com/results?search_query=<words>. Open only a YouTube watch or shorts URL. "
+                "Don't like, subscribe, comment, or open a link that leaves YouTube. Report the watch URL; the local save "
+                "uses that URL for the MP4 or MP3.",
     },
     "maps": {
         "host": r"google\.[a-z.]+/maps|maps\.google",
@@ -57,6 +59,33 @@ APPS: dict[str, dict] = {
 
 def plan_lines() -> str:
     return "\n".join(f"- {a['plan']}" for a in APPS.values())
+
+
+STRAY_SITES = re.compile(
+    r"y2mate|savefrom|ssyoutube|ytmp3|yt1s|keepvid|clipconverter|notube|9xbuddy|savenow|mp3juices|flvto|y2meta",
+    re.I,
+)
+NAV_REFUSAL = (
+    "Refused: stay on Google search, Google Images, or YouTube. Don't open other links. "
+    "Save a video from its YouTube URL, and save a picture from Google Images."
+)
+
+
+def navigation_block(url: str) -> str:
+    """Block anything that is not Google, YouTube, or one of the user's Google apps."""
+    raw = (url or "").strip()
+    if not raw or raw.startswith("about:"):
+        return ""
+    if not re.match(r"^https?://", raw, re.I):
+        raw = "https://" + raw
+    if STRAY_SITES.search(raw):
+        return NAV_REFUSAL
+    host = (urlparse(raw).hostname or "").lower().rstrip(".")
+    if host in {"youtu.be", "youtube.com"} or host.endswith(".youtube.com"):
+        return ""
+    if host == "google.com" or host.endswith(".google.com") or re.search(r"(^|\.)google(?:\.[a-z]{2,})+$", host):
+        return ""
+    return NAV_REFUSAL
 
 
 def tips_for(url: str) -> str:

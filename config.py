@@ -66,11 +66,11 @@ class LLMConfig:
 
 @dataclass(frozen=True)
 class AntiLoopConfig:
-    history_turns: int = 10              # user+assistant pairs kept
+    history_turns: int = 3               # recent pairs kept verbatim; older turns are compressed
     similarity_threshold: float = 0.75   # re-sample above this
     max_resamples: int = 1
     max_tool_calls_per_turn: int = 3
-    tool_result_max_chars: int = 1800
+    tool_result_max_chars: int = 12000  # enough for read-aloud of a page/file tool result
 
 
 @dataclass(frozen=True)
@@ -105,16 +105,26 @@ class AudioConfig:
     frame_samples: int = 512                  # 32 ms, Silero VAD native frame
     input_device: int | None = None if os.environ.get("JARVIS_MIC") is None else int(os.environ["JARVIS_MIC"])
     output_device: int | None = None if os.environ.get("JARVIS_SPEAKER") is None else int(os.environ["JARVIS_SPEAKER"])
-    # Wake word
-    wake_model: str = "hey_jarvis"
-    wake_threshold: float = 0.5
-    follow_up_window_s: float = 7.0           # talk again without wake word right after a reply
-    # VAD / endpointing
-    vad_threshold: float = 0.5
-    speech_pad_ms: int = 300
-    end_silence_ms: int = 650
-    max_utterance_s: float = 25.0
+    # Wake word: say this phrase (e.g. "hey jarvis") to listen. Default detection is
+    # STT/phrase matching (wake_model="phrase"). Set wake_model to an openWakeWord
+    # id or .onnx path (e.g. "hey_jarvis") only if you have a matching trained model.
+    wake_word: str = _env("WAKE_WORD", "hey jarvis")
+    wake_model: str = _env("WAKE_MODEL", "phrase")
+    wake_threshold: float = 0.7
+    follow_up_window_s: float = 0.0           # require the wake phrase again after a reply
+    # VAD / endpointing — energy gate + stricter idle VAD cuts TV/other voices;
+    # end_silence commits the utterance so a pause becomes a reply (not endless listen).
+    vad_threshold: float = 0.7
+    idle_vad_threshold: float = 0.7          # starting a wake-hunt clip needs clearer speech
+    speech_rms_min: float = _env("SPEECH_RMS_MIN", 0.003)             # ignore quiet / distant voices in the room
+    speech_pad_ms: int = 480
+    speech_start_ms: int = 128
+    end_silence_ms: int = _env("END_SILENCE_MS", 1200)                 # allow thinking pauses before committing
+    min_speech_ms: int = 280                  # discard blips shorter than this
+    max_utterance_s: float = 60.0
+    max_wake_utterance_s: float = 60.0         # preserve the full request after the wake word
     no_speech_timeout_s: float = 5.0
+    reject_cooldown_s: float = 0.3            # after ignoring a clip, don't re-trigger on same noise
     # Barge-in while JARVIS talks (no echo canceller: be stricter than normal VAD)
     barge_in_vad: float = 0.9
     barge_in_ms: int = 320
@@ -124,6 +134,10 @@ class AudioConfig:
     wake_threshold_while_speaking: float = 0.8
     post_speech_deaf_s: float = 0.6           # let room echo die out before listening again
     self_echo_similarity: float = 0.6         # drop transcripts that match what JARVIS just said
+    # Targeted voice filter (cocktail-party): lock onto the person who says the wake word.
+    voice_enroll_samples: int = 3
+    voice_match_min: float = 0.75             # cosine vs enrolled speaker embedding
+    voice_match_learning: float = 0.68        # looser bar while the print is still filling in
     # STT
     stt_model: str = _env("STT_MODEL", "distil-large-v3")
     stt_device: str = "cuda"
@@ -183,13 +197,28 @@ class AgentConfig:
     """Computer-use agent (computer_use.py)."""
     max_steps: int = _env("AGENT_MAX_STEPS", 25)
     web_max_steps: int = _env("AGENT_WEB_MAX_STEPS", 25)
-    max_parallel_tasks: int = 4           # sub-agents per request (Ollama serves 3 at once: OLLAMA_NUM_PARALLEL)
+    max_parallel_tasks: int = max(1, min(6, _env("AGENT_PARALLEL", 6)))
+    max_plan_tasks: int = 12              # includes dependent writers and reviewers
     log_steps: int = 8                    # recent steps shown to the model each turn
     screenshot_max_side: int = 1280
     change_min_pixels: int = 25           # changed pixels (480x270 grayscale) that count as "the screen changed"
     glide_ms: int = 260                   # ghost-cursor travel animation
     user_busy_timeout_s: float = 15.0     # user keeps using mouse/keyboard this long -> stop the task
     prefer_accessibility_clicks: bool = _env("AGENT_UIA", True)  # click via UI Automation, real mouse untouched
+
+
+@dataclass(frozen=True)
+class PhoneChatConfig:
+    """Phone ↔ JARVIS text channel over Tailscale (see docs/PHONE_CHAT.md)."""
+    enabled: bool = _env("PHONE_CHAT", True)
+    # Empty host = auto-bind Tailscale IPv4 only. Set to 127.0.0.1 for local dry-run.
+    host: str = _env("PHONE_CHAT_HOST", "")
+    port: int = _env("PHONE_CHAT_PORT", 8765)
+    # Shared secret (header X-Jarvis-Token / Authorization: Bearer). Empty = auto-generate into data/.
+    token: str = _env("PHONE_CHAT_TOKEN", "")
+    # Allow binding 0.0.0.0 only when explicitly set (still requires token). Prefer Tailscale IP.
+    allow_all_interfaces: bool = _env("PHONE_CHAT_ALLOW_ALL", False)
+    wake_udp_port: int = 9  # standard WoL
 
 
 LLM = LLMConfig()
@@ -200,5 +229,6 @@ AUDIO = AudioConfig()
 VOICE = VoiceConfig()
 MEMORY = MemoryConfig()
 ACTIONS = ActionsConfig()
+PHONE = PhoneChatConfig()
 
 ASSISTANT_NAME = "JARVIS"

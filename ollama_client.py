@@ -55,6 +55,10 @@ class OllamaClient:
 
     async def warm_up(self) -> None:
         """Load the chat + embedding models into VRAM and pin them (keep_alive=-1)."""
+        from openjutsu import gpu_reserved
+
+        if gpu_reserved():
+            return
         await self._client.post("/api/chat", json={"model": self.model, "messages": [], "keep_alive": LLM.keep_alive})
         try:
             await self.embed(["warm up"])
@@ -75,14 +79,24 @@ class OllamaClient:
             opts.update(overrides)
         return opts
 
+    @staticmethod
+    def _clean_messages(messages: list[dict]) -> list[dict]:
+        """Drop private keys (e.g. _cont) that Ollama's schema rejects."""
+        return [{k: v for k, v in m.items() if not str(k).startswith("_")} for m in messages]
+
     def _payload(self, messages, tools, options, stream, fmt) -> dict:
+        from openjutsu import gpu_reserved
+
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": self._clean_messages(messages),
             "stream": stream,
             "keep_alive": LLM.keep_alive,
             "options": self._options(options),
         }
+        if gpu_reserved():
+            body["options"]["num_gpu"] = 0
+            body["keep_alive"] = 0
         if tools:
             body["tools"] = tools
         if fmt is not None:
@@ -139,9 +153,12 @@ class OllamaClient:
 
     # -------------------------------------------------------------- embedding
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        r = await self._client.post(
-            "/api/embed", json={"model": LLM.embed_model, "input": texts, "keep_alive": LLM.keep_alive}
-        )
+        from openjutsu import gpu_reserved
+
+        payload = {"model": LLM.embed_model, "input": texts, "keep_alive": LLM.keep_alive}
+        if gpu_reserved():
+            payload.update(options={"num_gpu": 0}, keep_alive=0)
+        r = await self._client.post("/api/embed", json=payload)
         if r.status_code != 200:
             raise OllamaError(f"embed failed ({r.status_code}): {r.text[:200]}")
         return r.json()["embeddings"]

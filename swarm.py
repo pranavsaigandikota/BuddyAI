@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import time
+import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,7 +47,7 @@ log = logging.getLogger("jarvis.swarm")
 BRAVE = Path(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe")
 PROFILE = Path(os.environ.get("JARVIS_BROWSER_PROFILE") or DATA_DIR / "browser")  # the agents' signed-in profile
 REPORTS = Path.home() / "Documents" / "JARVIS" / "reports"
-COLORS = [("Cyan", "#4cc9ff"), ("Magenta", "#ff5cc8"), ("Lime", "#7dff6a"), ("Amber", "#ffb84c")]
+COLORS = [("Cyan", "#4cc9ff"), ("Magenta", "#ff5cc8"), ("Lime", "#7dff6a"), ("Amber", "#ffb84c"), ("Violet", "#ac8cff"), ("Coral", "#ff8275")]
 
 CURSOR_JS = r"""
 // links that open a new tab would leave the agent staring at the old page: keep them in this window
@@ -157,7 +158,7 @@ Actions:
 - type: "text" into a field; give x, y (and "target") to click the field first (its old content is replaced). "enter": true presses Enter after.
 - key: "keys" like "enter", "escape", "tab", "pagedown", "control+a".
 - scroll: "direction" up or down, "amount" 1-10 (x, y = area to scroll, optional).
-- goto: "text" = URL. Fastest way to reach a site or search: https://www.bing.com/search?q=... (or the site's own search URL). Google search shows CAPTCHAs to agents; use Bing or DuckDuckGo (https://duckduckgo.com/?q=...).
+- goto: "text" = URL. For research use https://www.google.com/search?q=... For a picture use https://www.google.com/search?udm=2&q=... For a video use https://www.youtube.com/results?search_query=... Stay on Google, Google Images, YouTube, or the user's Google apps. Do not open other links.
 - back: browser back.
 - read_page: get the page's text when you need exact facts, prices, names or numbers.
 - lookup: "text" = what you need to learn, e.g. "how to export a Google Calendar as .ics". Searches the web in the background and gives you step-by-step instructions (shown under "Instructions found online").
@@ -172,7 +173,8 @@ Rules:
 - If an action had no visible effect, or you already tried something twice, change approach.
 - You only READ, look things up and prepare. Never send, reply, forward, compose, post, share, buy, delete, archive or change anything that affects other people (those clicks are blocked). Email and messages are read-only: open and read them, never answer them.
 - Never type passwords or payment details. If a login page appears, use ask_user ("Please sign in to ... in the agent browser").
-- Stay on your sub-task; finish with done as soon as it's achieved. If the answer is already readable in the screenshot (a headline, a price, a temperature), reply done right away with it in "result"; don't click into things just to "fetch" what you can already see."""
+- Stay on your sub-task; finish with done as soon as it's achieved. If the answer is already readable in the screenshot (a headline, a price, a temperature), reply done right away with it in "result"; don't click into things just to "fetch" what you can already see.
+- References come from Google search, Google Images, or YouTube. Do not open a random result, blog, or converter. A video reference stops at the YouTube watch URL. A picture is saved from the Google Images preview."""
 
 WEB_SCHEMA = {
     "type": "object",
@@ -202,7 +204,7 @@ Bots only read and prepare: they never send, reply, post, share, buy or delete a
 Bots look up instructions online by themselves when they don't know how something is done, so plan the task even if you aren't sure of the steps.
 
 Rules:
-- Use 1 task if the job is simple or must happen step by step in one place. Split web work only into parts that can truly run in parallel (e.g. compare 3 providers = 3 web tasks; compare 2 products = 2 web tasks, one per product). Max 4 tasks.
+- Use 1 task if the job is simple or must happen step by step in one place. Split web work only into parts that can truly run in parallel (e.g. compare 3 providers = 3 web tasks; compare 2 products = 2 web tasks, one per product). Use 1 worker for a simple job, 2-3 for a moderate job, and up to {parallel} independent workers for a broad job. Max {plan_limit} tasks including dependent writers/reviewers. Scale by independent work, not urgency alone; important tasks need verification. Use dependencies for handoffs. Never assign duplicate work or concurrent edits to the same resource.
 - Keep every web goal small enough for ~15 browser steps: ONE item, ONE site or one search. Never "check several retailers"; say "find the price of X (e.g. via a Google Shopping search)".
 - Add a "draft" task only when the user wants something written (a draft, report, brief document, spec or tracker); it depends_on the tasks whose findings it uses. Add a "review" task (depends_on the draft) only for drafts that matter (emails to people, reports, specs).
 - Never add a task just to compare or summarise other tasks' results for a spoken answer: you do that yourself.
@@ -292,6 +294,7 @@ class Job:
     task: asyncio.Task | None = None
     started: float = field(default_factory=time.time)
     stage: str = "planning"
+    control_mode: str = "auto"
     agents: dict[str, str] = field(default_factory=dict)  # agent name -> its sub-task
     origin: dict | None = None    # set for scheduled routines: they run quietly and report to the scheduler
     board: list[tuple[str, str]] = field(default_factory=list)  # team board shared by all bots of the job
@@ -405,6 +408,8 @@ class BrowserHub:
         self._lock = asyncio.Lock()
         self._win_lock = asyncio.Lock()
         self.slots: set[int] = set()  # taken window slots (tile position + agent colour), across all jobs
+        self._pages = {}             # live visible windows indexed by global slot
+        self._profile = PROFILE
         self.recorder = None          # teach mode: callback(source, event) for what the user does in the teaching window
         self.keep_open = 0            # >0 while a user-facing window (teaching) must not be closed
 
@@ -439,9 +444,10 @@ class BrowserHub:
             self._pw = self._pw or await async_playwright().start()
             exe = str(BRAVE) if BRAVE.exists() else None
             self.visible = want
+            self._profile = PROFILE
+            self._pid = None
             size = {} if self.visible else {"viewport": {"width": 1366, "height": 900}}
-            self.ctx = await self._pw.chromium.launch_persistent_context(
-                str(PROFILE), executable_path=exe, headless=not self.visible,
+            launch_options = dict( executable_path=exe, headless=not self.visible,
                 no_viewport=self.visible, ignore_default_args=["--enable-automation"],
                 args=["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble", "--disable-popup-blocking",
                       "--disable-backgrounding-occluded-windows",
@@ -449,13 +455,36 @@ class BrowserHub:
                       "--disable-blink-features=AutomationControlled"],
                 **size,
             )
+            # A second launch against an owned profile can open blank tabs in the
+            # existing browser and then exit without a useful lock-error message.
+            if self._profile_owner(PROFILE):
+                self._profile = self._recovery_directory()
+                log.warning("Agent profile already owned; using %s", self._profile)
+                bus.emit("toast", "Using a separate agent browser; sign-in may be needed.")
+            try:
+                self.ctx = await self._pw.chromium.launch_persistent_context(str(self._profile), **launch_options)
+            except Exception as exc:
+                if self._profile != PROFILE or not any(term in str(exc).lower() for term in (
+                    "profile appears to be in use", "processsingleton", "singletonlock",
+                    "user data directory is already in use", "profile already in use",
+                    "target page, context or browser has been closed",
+                )):
+                    raise
+                self._profile = self._recovery_directory()
+                log.warning("Agent browser startup failed; retrying with %s", self._profile)
+                bus.emit("toast", "Restarting the agent browser with a separate profile; sign-in may be needed.")
+                self.ctx = await self._pw.chromium.launch_persistent_context(str(self._profile), **launch_options)
             await self.ctx.add_init_script(script=GUARD_JS)
             await self.ctx.add_init_script(script=CURSOR_JS)
             from teach import REC_JS
 
             await self.ctx.expose_binding("__jarvisRec", lambda source, ev: self.recorder and self.recorder(source, ev))
             await self.ctx.add_init_script(script=REC_JS)
-            self.ctx.on("close", lambda *_: setattr(self, "ctx", None))
+            opened_context = self.ctx
+            def forget_closed(*_):
+                if self.ctx is opened_context:
+                    self.ctx = None
+            self.ctx.on("close", forget_closed)
             if self.visible:  # Brave may restore tabs from an earlier run; start from one clean window
                 for p in self.ctx.pages[1:]:
                     try:
@@ -494,7 +523,12 @@ class BrowserHub:
                 await launcher.evaluate("() => { window.open('about:blank', '_blank', 'popup=yes,width=900,height=700'); }")
             page = await info.value
             page._jarvis_used = True
-        await self._place(page, slot, total)
+        async with self._win_lock:
+            self._pages[slot] = page
+            live = sorted((s, p) for s, p in self._pages.items() if not p.is_closed())
+            self._pages = dict(live)
+            for index, (_, live_page) in enumerate(live):
+                await self._place(live_page, index, len(live))
         if not settings.agent_browser_visible and not quiet:
             await asyncio.sleep(0.2)
             await asyncio.to_thread(self.pin_windows, True)
@@ -530,10 +564,34 @@ class BrowserHub:
         await asyncio.to_thread(self.pin_windows, False)  # ...but don't keep it pinned
         return page
 
+    @staticmethod
+    def _profile_owner(profile: Path) -> int | None:
+        wanted = os.path.normcase(os.path.abspath(profile))
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            try:
+                args = proc.info["cmdline"] or []
+                if (proc.info["name"] or "").lower() not in {"brave.exe", "chrome.exe", "chromium.exe", "msedge.exe"}:
+                    continue
+                if any(arg.startswith("--type=") for arg in args):
+                    continue
+                for i, arg in enumerate(args):
+                    value = arg.split("=", 1)[1] if arg.startswith("--user-data-dir=") else (
+                        args[i + 1] if arg == "--user-data-dir" and i + 1 < len(args) else "")
+                    if value and os.path.normcase(os.path.abspath(value.strip('"'))) == wanted:
+                        return proc.pid
+            except (psutil.Error, OSError, ValueError):
+                continue
+        return None
+
+    def _recovery_directory(self) -> Path:
+        if not getattr(self, "_recovery_profile", None):
+            self._recovery_profile = Path(tempfile.mkdtemp(prefix="billy-browser-"))
+        return self._recovery_profile
+
     def _browser_pid(self) -> int | None:
         if getattr(self, "_pid", None) and psutil.pid_exists(self._pid):
             return self._pid
-        profile = str(PROFILE).lower()
+        profile = str(self._profile).lower()
         for p in psutil.process_iter(["name", "cmdline"]):
             try:
                 cmd = " ".join(p.info["cmdline"] or []).lower()
@@ -600,14 +658,16 @@ class BrowserHub:
         import win32api
 
         try:
-            work = win32api.GetMonitorInfo(win32api.MonitorFromPoint((0, 0)))["Work"]
+            monitors = [win32api.GetMonitorInfo(m[0]) for m in win32api.EnumDisplayMonitors()]
+            secondary = next((m for m in monitors if not (m.get("Flags", 0) & 1)), None)
+            work = (secondary or win32api.GetMonitorInfo(win32api.MonitorFromPoint((0, 0))))["Work"]
             L, T, R, B = work
-            cols = 1 if total == 1 else 2
-            rows = 1 if total <= 2 else 2
+            if secondary is None:
+                L += int((R - L) * 0.45)  # keep the left side free for the user's work
+            cols = 1 if total <= 2 else 2
+            rows = (total + cols - 1) // cols
             w, h = (R - L) // cols, (B - T) // rows
-            if total == 1:
-                w = int((R - L) * 0.6)
-            c, r = slot % cols, (slot // cols) % rows
+            c, r = slot % cols, slot // cols
             cdp = await page.context.new_cdp_session(page)
             win = await cdp.send("Browser.getWindowForTarget")
             await cdp.send("Browser.setWindowBounds", {"windowId": win["windowId"], "bounds": {"windowState": "normal"}})
@@ -625,6 +685,7 @@ class BrowserHub:
                 await self.ctx.close()
         finally:
             self.ctx = None
+            self._pages.clear()
 
 
 # ------------------------------------------------------------------ web agent
@@ -635,7 +696,7 @@ class WebAgent:
         self.context = context
         self.gov = gov
         self.job = job
-        self.label = f"{name} {task.role}".strip()
+        self.label = f"Job {job.id} · {name} {task.role}".strip() if job else f"{name} {task.role}".strip()
         self.skill = skills.get(task.skill) if task.skill else None
         self.steps: list[Step] = []
         self.reads: list[str] = []
@@ -902,6 +963,10 @@ class WebAgent:
                 url = "https://" + url
             if CHECKOUT_URL.search(url):
                 return BLOCK_NOTE
+            from apps import navigation_block
+            blocked = navigation_block(url)
+            if blocked:
+                return blocked
             await page.goto(url, wait_until="domcontentloaded", timeout=25000)
             return f"opened {url[:80]}"
         if kind == "back":
@@ -912,11 +977,12 @@ class WebAgent:
             return "waited"
         if kind == "read_page":
             text = await page.evaluate("document.body ? document.body.innerText : ''")
-            text = re.sub(r"\n\s*\n+", "\n", text or "").strip()[:2500]
+            text = re.sub(r"\n\s*\n+", "\n", text or "").strip()[:8000]
             self.reads.append(f"[{await page.title()}]\n{text}")
             return f"read {len(text)} chars of page text"
         if kind == "scroll":
             x, y = px(a) if "x" in a and "y" in a else (vw / 2, vh / 2)
+            await self._cursor(x, y, "scrolling")
             await page.mouse.move(x, y)
             amount = max(1, min(10, int(a.get("amount") or 4)))
             await page.mouse.wheel(0, (-1 if a.get("direction") == "up" else 1) * amount * 120)
@@ -934,6 +1000,7 @@ class WebAgent:
                 return BLOCK_NOTE
             if MAIL_HOSTS.search(page.url) and combo not in SAFE_MAIL_KEYS:
                 return "refused: in email only navigation keys are allowed (reading only)."
+            await self._cursor(*self._pos, f"key {combo}")
             await page.keyboard.press(combo)
             return f"pressed {combo}"
 
@@ -949,12 +1016,21 @@ class WebAgent:
             await self._cursor(x, y, label, click=True)
             await page.mouse.click(x, y, click_count=2 if kind == "double_click" else 1)
             if kind != "type":
+                from apps import navigation_block
+                blocked = navigation_block(page.url)
+                if blocked:
+                    try:
+                        await page.go_back(wait_until="domcontentloaded", timeout=15000)
+                    except Exception:
+                        pass
+                    return blocked
                 return f"{kind.replace('_', ' ')}ed"
             await page.keyboard.press("Control+a")
         if kind == "type":
             if "x" not in a and MAIL_HOSTS.search(page.url):
                 return "refused: in email, click the search box first (reading only)."
             text = a.get("text") or ""
+            await self._cursor(*self._pos, "typing")
             await page.keyboard.type(text, delay=12)
             if a.get("enter"):
                 await page.keyboard.press("Enter")
@@ -1027,7 +1103,7 @@ class Swarm:
         ranked = sorted(self.jobs.values(), key=score, reverse=True)
         return [ranked[0].id] if ranked and score(ranked[0]) >= 1 else []
 
-    def start(self, goal: str, origin: dict | None = None) -> str:
+    def start(self, goal: str, origin: dict | None = None, mode: str = "auto") -> str:
         goal = goal.strip()
         for j in self.jobs.values():
             if difflib.SequenceMatcher(None, j.goal.lower(), goal.lower()).ratio() > 0.85:
@@ -1037,7 +1113,7 @@ class Swarm:
                 f"Not started: {MAX_JOBS} jobs are already running ({self.describe()}). Tell the user and ask which "
                 "one to stop first (agent_jobs stop)."
             )
-        job = Job(next(self._ids), goal, origin=origin)
+        job = Job(next(self._ids), goal, origin=origin, control_mode=mode)
         self.jobs[job.id] = job
         job.task = asyncio.create_task(self._run(job))
         if settings.agent_browser_visible and self._opened_for_login:
@@ -1080,14 +1156,21 @@ class Swarm:
             state.set_status(Status.ACTING, f"{jobs}{agents} agent{'s' if agents != 1 else ''} working" if agents
                              else f"{jobs}planning")
 
-    async def _plan(self, goal: str) -> list[Task]:
+    async def _plan(self, goal: str, mode: str = "auto") -> list[Task]:
+        explicit_screen = re.search(
+            r"\b(?:take (?:control (?:of|over) )?(?:my|the) (?:screen|computer|desktop)|"
+            r"control my (?:screen|computer|desktop)|use my (?:current |existing )?(?:screen|window|browser)|"
+            r"on my (?:current )?screen)\b", goal, re.I,
+        )
+        if mode == "desktop" or (mode == "auto" and explicit_screen):
+            return [Task("desktop1", "desktop", goal, role="Screen control")]
         taught = skills.plan_lines()
         system = PLAN_PROMPT.format(
-            apps=apps.plan_lines(), skills=f"\nTaught routines (assign one with skill):\n{taught}\n" if taught else ""
+            parallel=AGENT.max_parallel_tasks, plan_limit=AGENT.max_plan_tasks, apps=apps.plan_lines(), skills=f"\nTaught routines (assign one with skill):\n{taught}\n" if taught else ""
         )
         msg = await self.client.chat(
             [{"role": "system", "content": system}, {"role": "user", "content": f"Request: {goal}"}],
-            options={"temperature": 0.2, "num_predict": 700, "repeat_penalty": 1.05, "frequency_penalty": 0.0},
+            options={"temperature": 0.2, "num_predict": 1600, "repeat_penalty": 1.05, "frequency_penalty": 0.0},
             fmt=PLAN_SCHEMA,
         )
         try:
@@ -1095,7 +1178,7 @@ class Swarm:
         except json.JSONDecodeError:
             raw = []
         tasks = []
-        for i, r in enumerate(raw[: AGENT.max_parallel_tasks]):
+        for i, r in enumerate(raw[: AGENT.max_plan_tasks]):
             if not r.get("goal"):
                 continue
             kind = r.get("kind") if r.get("kind") in ("web", "desktop", "draft", "review") else "web"
@@ -1124,7 +1207,7 @@ class Swarm:
         try:
             if not settings.screen_enabled:
                 raise RuntimeError("Screen access is off")
-            tasks = await self._plan(goal)
+            tasks = await self._plan(goal, job.control_mode)
             log.info("job %d plan for %r: %s", job.id, goal,
                      [(t.id, t.kind, t.role, t.goal[:60], t.depends_on) + ((t.skill,) if t.skill else ()) for t in tasks])
             n_web = sum(t.kind == "web" for t in tasks)
@@ -1180,6 +1263,11 @@ class Swarm:
                     await self.hub.close()  # watch mode: nothing left on screen once the team is done
                 elif self.hub.ctx is not None:
                     self._idle_closer = asyncio.create_task(self._close_when_idle())
+        if status == "failed" and not job.quiet:
+            from builder import ask_builder
+            tried = "\n".join(f"{r.agent}: {r.summary}" for r in results.values())
+            if ask_builder(goal, summary, tried):
+                summary = "I'm asking the builder how to do this so I can do it next time. " + summary
         log.info("job %d %s in %.1fs: %s", job.id, status, time.perf_counter() - t0, summary)
         if job.quiet and self.on_routine_finished:
             self.on_routine_finished(job, status, summary)
@@ -1286,7 +1374,7 @@ class Swarm:
 
     async def _web_agent(self, job: Job, t: Task, ctx: str, slot: int, name: str, color: str, n_web: int) -> SubResult:
         try:
-            total = n_web if len(self.jobs) == 1 else 4  # with several jobs, everyone gets a quarter of the screen
+            total = min(n_web, self.gov.limit("windows"))
             page = await self.hub.new_window(slot, max(1, total), quiet=job.quiet)
         except Exception as e:
             log.exception("[%s] couldn't open a window", name)

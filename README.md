@@ -1,8 +1,8 @@
-# JARVIS – local multimodal desktop co-pilot
+# BuddyAI (JARVIS) – local multimodal desktop copilot
 
 A fully local voice assistant for Windows that hears you, sees your screen and webcam, remembers
 what matters about you, and can act on the PC (read/edit code, run safe commands, control apps).
-Everything runs on one RTX 4070 Ti SUPER (16 GB) with no cloud calls.
+Core speech, vision, reasoning, memory, and video inference run locally. Optional browser research, phone access, and external service integrations use the network.
 
 It runs **in the background**: no window by default, just a tray orb whose colour shows the state.
 
@@ -19,8 +19,7 @@ run_jarvis.bat          # background (no console)
 run_jarvis_debug.bat    # same, with a console log
 ```
 
-Say **"Hey Jarvis"** (rising "bwoop"), then speak. After it answers you have ~7 s to reply without
-the wake word (soft "bloop" = your turn).
+Say **"Hey Jarvis"** followed by your request. Use the wake phrase again for each new turn, or press the Talk hotkey.
 
 | Control | How |
 |---|---|
@@ -30,9 +29,9 @@ the wake word (soft "bloop" = your turn).
 | Stop speaking / cancel | `Ctrl+Alt+X`, **Stop**, or say "Hey Jarvis" |
 | Camera, screen awareness, spoken replies, wake-word mode, sound effects | tray right-click menu or panel buttons (all persist) |
 | Fresh conversation (memory kept) | tray menu |
+| Phone text chat (Tailscale) | tray → **Phone chat URL** — see [docs/PHONE_CHAT.md](docs/PHONE_CHAT.md) |
 
-**Camera interactions:** wave at the webcam and JARVIS checks in out loud (then listens for ~7 s without the
-wake word). Coming back after 15+ minutes away gets a short greeting (`JARVIS_GREET_AFTER_AWAY_S=0` disables).
+**Camera interactions:** wave at the webcam and JARVIS checks in out loud. Coming back after 15+ minutes away gets a short greeting (`JARVIS_GREET_AFTER_AWAY_S=0` disables).
 Waves are detected cheaply on the CPU (motion beside/above your face swinging left-right ≥ 3 times; head
 sway, single swipes and lighting changes are ignored) and confirmed by one tiny VLM yes/no before reacting.
 20 s cooldown. Turn off with `JARVIS_WAVE=0` or by turning the camera off.
@@ -46,14 +45,14 @@ blue speaking · red problem. A red slash means the mic is muted.
 
 ## Generate a video locally
 
-Tell BuddyAI, “Make an 18-second town skit where the streetlights start charging rent.” It will return a job ID. Ask for the latest video status to get the MP4 path when the job finishes.
+Tell BuddyAI, “Make an 18-second town skit where the streetlights start charging rent.” For interactive video requests, review the proposed direction, ask for edits, or say “Approve video” to queue a render. Ask for video status to retrieve the MP4 path when the worker finishes.
 
 The pipeline runs Ollama, Wan 2.2 in the local ComfyUI runtime, Windows narration, and FFmpeg on this PC. Pick town for the blocky skit style or cinematic for other visual stories. The [video skill](skills/wan-video/SKILL.md) documents reference clips, per-shot keyframes, local rendering commands, and recovery.
 
 ## Architecture
 
 ```
-mic ─► openWakeWord "hey jarvis" + Silero VAD (CPU) ─► faster-whisper distil-large-v3 (CUDA int8)
+mic ─► wake "hey jarvis" (phrase/STT) + Silero VAD (CPU) ─► faster-whisper distil-large-v3 (CUDA int8)
                                                           │
 webcam ring buffer ─┐                                     ▼
 screen pHash + active window ─► perception ─► brain (async) ─► Ollama qwen3-vl:8b-instruct (streaming, tools)
@@ -74,7 +73,11 @@ screen pHash + active window ─► perception ─► brain (async) ─► Ollam
 | `ollama_client.py` | Native Ollama REST client (keep_alive, repeat_penalty, images, streamed tool calls) |
 | `core.py` | Event bus, persisted toggles (`data/settings.json`), status, logging |
 | `config.py` | Every tunable; override with `JARVIS_<NAME>` env vars |
+| `phone_chat.py` | Tailscale-bound phone text UI + API (token auth, WS streaming) |
+| `phone_share.py` | Phone media store + optional Drive sync-folder copy |
+| `wake_lan.py` | Wake-on-LAN magic packet + NIC/MAC report |
 | `scripts/smoke_test.py` | Headless test of LLM + tools + memory (no audio) |
+| `scripts/phone_chat_test.py` | Dry-run: auth reject + message loopback |
 
 ### Key design decisions
 
@@ -109,7 +112,7 @@ screen pHash + active window ─► perception ─► brain (async) ─► Ollam
 |---|---|
 | Boot (all models hot) | ~15 s |
 | Whisper distil-large-v3, 4 s clip | ~0.2–0.5 s |
-| First spoken sentence (warm, text question) | 0.4–1.2 s from end of speech to text |
+| First spoken sentence (warm, text question) | 0.4–1.2 s from end of input to first reply text |
 | Screen question incl. screenshot | ~1.3 s to first sentence |
 | F5-TTS per sentence (nfe 16) | 450–560 ms, ~7× real-time |
 | VRAM total (LLM + embedder + F5 + Whisper + desktop) | ~9.4 GB / 16 GB |
@@ -153,6 +156,11 @@ via `anaconda3\envs\whisperx\python.exe buddy_ui_server.py`. Voice references we
 - No acoustic echo cancellation, hence half-duplex on speakers (see above).
 - "Read active file" finds the file by the window title's file name under `ACTIONS.project_roots`; give a
   path if it picks the wrong one.
-- The wake word is the stock openWakeWord "hey jarvis" model; a custom-trained model would cut false wakes.
+- Wake word defaults to **"hey jarvis"** via phrase/STT matching (`JARVIS_WAKE_WORD`, `JARVIS_WAKE_MODEL=phrase`).
+  For openWakeWord instead, set `JARVIS_WAKE_MODEL` to a model id or `.onnx` path that matches that word.
 - Possible upgrades: Windows UI Automation for exact editor text, a proper MCP stdio server around
   `actions_mcp`, autostart at login.
+- Phone chat over Tailscale is implemented (`phone_chat.py`); **install Tailscale on PC + phone**
+  before remote use. Cold power-on needs LAN WoL (not Tailscale alone) — see `docs/PHONE_CHAT.md`.
+
+See [the project summary](docs/PROJECT_SUMMARY.md) for a resume-ready description and a technical feature inventory.

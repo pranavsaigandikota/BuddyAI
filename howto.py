@@ -162,10 +162,9 @@ async def lookup(client, question: str) -> str:
             headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.8"},
             follow_redirects=True, timeout=httpx.Timeout(8.0, connect=5.0),
         ) as c:
-            urls, snippets = await _search(c, question)
-            pages = [p for p in await asyncio.gather(*(_fetch(c, u) for u in urls[:4])) if len(p) > 300][:3]
-        if pages or snippets:
-            body = "\n\n".join(f"[Page {i + 1}]\n{p}" for i, p in enumerate(pages)) or ""
+            _urls, snippets = await _search(c, question)
+        if snippets:
+            body = ""
             msg = await client.chat(
                 [{"role": "system", "content": GUIDE_PROMPT.format(q=question)},
                  {"role": "user", "content": f"Search results:\n{snippets}\n\n{body}"[:12000]}],
@@ -176,7 +175,7 @@ async def lookup(client, question: str) -> str:
             if guide.upper().startswith("NO GUIDE") or len(guide) < 20:
                 log.debug("how-to rejected reply: %r", guide[:200])
                 guide = ""
-        log.info("how-to %r: %d results, %d pages read, %s in %.1fs", question, len(urls), len(pages),
+        log.info("how-to %r: snippets only, %s in %.1fs", question,
                  "found steps" if guide else "nothing useful", time.perf_counter() - t0)
         if guide:
             _load()[key] = {"q": question, "guide": guide, "t": time.time()}

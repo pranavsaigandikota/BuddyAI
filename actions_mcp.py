@@ -36,19 +36,90 @@ log = logging.getLogger("jarvis.actions")
 pyautogui.FAILSAFE = True  # slam the mouse into a screen corner to abort GUI automation
 pyautogui.PAUSE = 0.03
 
-READ_LIMIT = 4000
+READ_LIMIT = 12000  # room for read-aloud / detailed explain of a file or selection
 
 # ------------------------------------------------------------------ schemas
 TOOL_SCHEMAS: list[dict] = [
+    {"type": "function", "function": {
+        "name": "process_monitor",
+        "description": "Find Windows processes, watch a PID until it exits, list watches, or stop watching.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["find", "watch", "status", "unwatch"]},
+            "name": {"type": "string", "description": "Optional executable name filter for find."},
+            "pid": {"type": "integer", "description": "Exact process ID for watch or unwatch."},
+        }, "required": ["action"]},
+    }},
+    {"type": "function", "function": {
+        "name": "fetch_youtube",
+        "description": (
+            "Save a YouTube video on this PC with yt-dlp and FFmpeg. Pass the watch URL. "
+            "If you only have a title, pass that and the tool resolves one watch URL locally. "
+            "format mp4 is best MP4 video up to 1080p plus best M4A audio. format mp3 is audio only. "
+            "Do not open a browser download, YouTube Studio, or any converter site. Returns the local path."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string", "description": "YouTube watch, shorts, or youtu.be URL."},
+            "title": {"type": "string", "description": "Video title, used only when url is empty."},
+            "format": {"type": "string", "enum": ["mp4", "mp3"], "description": "mp4 for picture, mp3 for audio only. Defaults to mp4."},
+        }, "required": []},
+    }},
+    {"type": "function", "function": {
+        "name": "convert_media",
+        "description": "Convert a file that is already on this PC into a new MP4, or extract MP3 audio. For a YouTube URL, use fetch_youtube.",
+        "parameters": {"type": "object", "properties": {
+            "source": {"type": "string", "description": "Absolute path of an existing local audio or video file."},
+            "format": {"type": "string", "enum": ["mp4", "mp3"]},
+        }, "required": ["source", "format"]},
+    }},
+    {"type": "function", "function": {
+        "name": "local_song",
+        "description": "Generate an original standalone WAV using local HeartMuLa after the user requests it and song details are clear.",
+        "parameters": {"type": "object", "properties": {
+            "lyrics": {"type": "string", "description": "Original or user-supplied lyrics, or [Instrumental]."},
+            "tags": {"type": "string", "description": "Genre, mood, tempo, instruments, language and vocal direction."},
+            "seconds": {"type": "integer", "minimum": 10, "maximum": 60},
+        }, "required": ["lyrics", "tags"]},
+    }},
+    {
+        "type": "function",
+        "function": {
+            "name": "openjutsu",
+            "description": (
+                "Replace a person in a local video with a character photo using Openjutsu (MiniMax H3). "
+                "Use start for a monitored batch. Actions: doctor, ensure, start, status."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["doctor", "ensure", "start", "status"]},
+                    "video": {"type": "string", "description": "Local MP4 (or MOV/MKV/WebM) to edit."},
+                    "character": {"type": "string", "description": "Local character photo path."},
+                    "role": {"type": "string", "description": "Who they replace, e.g. the singer. Leave empty to auto-name."},
+                    "mode": {"type": "string", "enum": ["simple", "montage"], "description": "Use montage when selecting one performer among several. Give role as who - visible clothing and features."},
+                    "vertical": {"type": "boolean", "description": "For Shorts or vertical requests, center-crop the final export to 720x1280."},
+                    "face_reference": {"type": "string", "description": "Local face reference for a separate MiniMax face repair after each swap segment."},
+                    "bit_seconds": {"type": "number", "description": "Segment length. Use about 5–6 seconds for the MiniMax face repair workflow."},
+                    "target": {"type": "string", "description": "SAM track text. Default person."},
+                    "seconds": {"type": "number", "description": "How many seconds from the start to use. Default 30, maximum 60."},
+                    "start_at": {"type": "number", "description": "Seconds into the source to begin."},
+                    "job_id": {"type": "string"},
+                    "no_lip_sync": {"type": "boolean", "description": "True for music videos the character should not lip-sync. Default true."},
+                    "resolution": {"type": "string", "enum": ["480p", "576p", "736p", "768p", "1080p"], "description": "Output resolution. Default 736p."},
+                    "motion": {"type": "integer", "enum": [512, 768, 1376], "description": "Motion reference size. Default 768."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
             "name": "local_video",
-            "description": "Generate an original video on the PC, check a video job, or resume an existing job. No upload.",
+            "description": "Propose an original local video for approval, check a video job, or resume an existing job.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "status", "latest", "resume", "doctor"]},
+                    "action": {"type": "string", "enum": ["propose", "propose_animate", "animate_doctor", "status", "latest", "resume", "doctor"]},
                     "story": {"type": "string", "description": "The user's story and creative direction for a new video."},
                     "job_id": {"type": "string"},
                     "seconds": {"type": "integer", "minimum": 6, "maximum": 60},
@@ -56,6 +127,14 @@ TOOL_SCHEMAS: list[dict] = [
                     "profile": {"type": "string", "enum": ["draft", "standard"]},
                     "reference": {"type": "string", "description": "Optional local image path supplied by the user."},
                     "reference_clip": {"type": "string", "description": "Optional user-provided local clip to study for pacing and direction."},
+                    "motion_clip": {"type": "string", "description": "Local dance clip for Wan Animate."},
+                    "animate_mode": {"type": "string", "enum": ["move", "mix"]},
+                    "animate_seconds": {"type": "number", "minimum": 1, "maximum": 4},
+                    "clip_offset": {"type": "number", "minimum": 0},
+                    "target_mask": {"type": "string", "description": "White silhouette on black drawn on the first frame of the selected clip segment."},
+                    "target_person": {"type": "string", "description": "For Mix, identify the existing performer by visible clothing or appearance if no mask is supplied."},
+                    "character_query": {"type": "string", "description": "Google Images query for a full-body character image."},
+                    "web_references": {"type": "boolean", "description": "Search Google Images for shots without supplied images. Defaults to true. Set false for an offline render."},
                     "captions": {"type": "boolean"},
                 },
                 "required": ["action"],
@@ -153,17 +232,20 @@ TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "computer_task",
             "description": (
-                "Hand a multi-step job to your agent team. It plans the work and runs several sub-agents at once, "
-                "each in its own invisible background browser with its own cursor (plus one desktop agent for local "
-                "apps), then reports one combined answer while the user keeps working. Use for research and "
+                "Spawn YOUR own background agents (the built-in team, not Cursor). Call this whenever the user says "
+                "to spawn agents, run subagents, or do a multi-step job. It plans the work and runs several "
+                "sub-agents at once, each in its own visible tiled browser with its own independent cursor (plus one desktop agent "
+                "for local apps). Browser agents work alongside the user; desktop actions may need the user to pause. The team shares findings and reports one combined answer. Use for research, "
                 "comparisons, reading Gmail and prioritising it, checking Google Calendar, and multi-step "
-                "website/app workflows. Read-and-prepare only: agents never send, post, buy or delete. Use "
+                "website/app workflows. Set mode=desktop when asked to take control of the screen, use the current window, "
+                "or visibly operate the user's desktop. Preserve that request in the goal. Read-and-prepare only: agents never send, post, buy or delete. Use "
                 "pc_automation instead for a single quick command (open an app, volume, a hotkey)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "goal": {"type": "string", "description": "The complete task in one clear instruction, including every detail the user gave."},
+                    "mode": {"type": "string", "enum": ["auto", "desktop"], "description": "desktop = take control of the current screen with the visible agent cursor; auto = plan independent browser workers as appropriate."},
                 },
                 "required": ["goal"],
             },
@@ -174,15 +256,18 @@ TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "smart_light",
             "description": (
-                "Control the user's Govee light bulb. action: on | off | color (color = a name like 'red', "
+                "Control the user's Govee light bulbs. action: on | off | color (color = a name like 'red', "
                 "'warm white', or a hex code; optional level) | brightness (level 1-100) | scene (scene = focus, "
-                "reading, relax, night, movie, party, jarvis, or 'screen sync' to follow the screen colours) | status. "
+                "reading, relax, night, movie, party, jarvis, or 'screen sync' for four bulbs to follow the four "
+                "quadrants of the center third of the screen while BuddyAI is idle) | status | scan | open_controls "
+                "(open the standalone Govee Screen Sync desktop app when asked to open Govee or its controls). "
+                "For requests to sync the bulbs to the screen, use action scene with scene 'screen sync'. "
                 "The Google Home Mini speaker can't be controlled."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["on", "off", "color", "brightness", "scene", "status"]},
+                    "action": {"type": "string", "enum": ["on", "off", "color", "brightness", "scene", "status", "scan", "open_controls"]},
                     "color": {"type": "string"},
                     "level": {"type": "integer", "description": "Brightness 1-100."},
                     "scene": {"type": "string"},
@@ -347,19 +432,26 @@ BUY_INTENT = re.compile(
 _READ_ONLY_WORK = {"read_selection", "read_active_file", "read_file", "read_clipboard"}
 _ACTION_WORDS = re.compile(
     r"\b(type|write|insert|paste|put|add|append|replace|change|edit|fix|refactor|rename|update|continue|finish|"
-    r"complete|implement|save|copy|open|launch|start|run|execute|close|quit|press|hit|click|play|pause|resume|"
+    r"complete|implement|save|copy|convert|extract|monitor|watch|open|launch|start|run|execute|close|quit|press|hit|click|play|pause|resume|"
     r"skip|next|previous|stop|mute|unmute|volume|louder|quieter|turn (it )?(up|down)|switch|focus|go to|"
     r"minimi[sz]e|maximi[sz]e|search|google|look up|create|make|generate|render|install|build|commit|remember|forget|"
     r"note|send|do it|go ahead|yes|yeah|yep|sure|please|confirm|proceed|find|check|look for|navigate|show me|"
     r"download|upload|fill|set( up)?|enable|disable|turn (on|off)|sign (in|out)|log (in|out)|reply|schedule|"
-    r"book|organi[sz]e|sort|move|take (over|control)|dim|brighten|lights?|lamp|bulb|(can|could|would|will) you|i (want|need) you to)\b",
+    r"book|organi[sz]e|sort|move|take (over|control)|dim|brighten|lights?|lamp|bulb|(can|could|would|will) you|i (want|need) you to|"
+    r"subagent|agents?)\b",
     re.I,
 )
 
 
 def is_side_effect(name: str, args: dict) -> bool:
+    if name == "process_monitor":
+        return args.get("action") in {"watch", "unwatch"}
+    if name in {"local_song", "convert_media", "fetch_youtube"}:
+        return True
+    if name == "openjutsu" and args.get("action") in {"ensure", "start"}:
+        return True
     if name == "local_video":
-        return args.get("action") in {"start", "resume"}
+        return args.get("action") == "resume"
     if name == "continue_or_edit_work":
         return args.get("action") not in _READ_ONLY_WORK
     if name == "pc_automation":
@@ -495,6 +587,11 @@ class ActionEngine:
         self.schemas = TOOL_SCHEMAS
         self._handlers: dict[str, Callable[[dict], Awaitable[str]]] = {
             "local_video": self.local_video,
+            "openjutsu": self.openjutsu,
+            "process_monitor": self.process_monitor,
+            "local_song": self.local_song,
+            "fetch_youtube": self.fetch_youtube,
+            "convert_media": self.convert_media,
             "continue_or_edit_work": self.continue_or_edit_work,
             "inspect_screen_region": self.inspect_screen_region,
             "inspect_camera_view": self.inspect_camera_view,
@@ -507,6 +604,8 @@ class ActionEngine:
             "routines": self.routines_tool,
             "teach": self.teach_tool,
         }
+        self.pending_video: dict | None = None
+        self.process_watches: dict[int, tuple[str, asyncio.Task]] = {}
         self.agent = None  # ComputerAgent, attached by the runtime
         self.light = None  # LightSync, attached by the runtime
         self.routines = None  # routines.Scheduler, attached by the runtime
@@ -539,21 +638,125 @@ class ActionEngine:
         log.info("tool %s(%s) -> %.0f ms: %s", name, json.dumps(args)[:200], (time.perf_counter() - t0) * 1000, result[:160])
         return result
 
+    async def process_monitor(self, args: dict) -> str:
+        action = args["action"]
+        if action == "find":
+            name = args.get("name", "").casefold().strip()
+            matches = [p.info for p in psutil.process_iter(["pid", "name"])
+                       if p.info["name"] and name in p.info["name"].casefold()]
+            return json.dumps({"matches": matches[:30], "total": len(matches)})
+        if action == "status":
+            return json.dumps([{"pid": pid, "name": name}
+                               for pid, (name, _) in self.process_watches.items()])
+        pid = args.get("pid")
+        if type(pid) is not int or pid <= 0:
+            raise ValueError("Provide a positive Windows process ID.")
+        if action == "unwatch":
+            watch = self.process_watches.pop(pid, None)
+            if watch:
+                watch[1].cancel()
+            return "Watch removed." if watch else "That PID has no active watch."
+        if action != "watch":
+            raise ValueError("Unknown process monitor action.")
+        if pid in self.process_watches:
+            return f"Already watching PID {pid}."
+        process = psutil.Process(pid)
+        name = process.name()
+        self.process_watches[pid] = (name, asyncio.create_task(self._watch_process(process, name)))
+        return f"Watching {name} (PID {pid}). I’ll notify you when it exits."
+
+    async def _watch_process(self, process, name):
+        try:
+            while process.is_running():
+                await asyncio.sleep(3)
+            text = f"{name} (PID {process.pid}) exited."
+            bus.emit("alert", {"title": "Process monitor", "text": text})
+            bus.emit("reply_done", text)
+        finally:
+            watch = self.process_watches.get(process.pid)
+            if watch and watch[1] is asyncio.current_task():
+                self.process_watches.pop(process.pid, None)
+
+    async def fetch_youtube(self, args: dict) -> str:
+        from local_video import fetch_youtube, resolve_youtube
+
+        output_format = (args.get("format") or "mp4").lower()
+        url = (args.get("url") or "").strip()
+        title = (args.get("title") or "").strip()
+        if not url and re.match(r"https?://", title, re.I):
+            url = title
+        if not url:
+            url = await asyncio.to_thread(resolve_youtube, title)
+        result = await asyncio.to_thread(fetch_youtube, url, output_format)
+        return json.dumps(result, ensure_ascii=False)
+
+    async def convert_media(self, args: dict) -> str:
+        from local_video import convert_media
+
+        result = await asyncio.to_thread(convert_media, args["source"], args["format"])
+        return json.dumps(result, ensure_ascii=False)
+
+    async def local_song(self, args: dict) -> str:
+        from local_video import start_song
+
+        result = await asyncio.to_thread(start_song, args["lyrics"], args["tags"], args.get("seconds", 60))
+        return json.dumps(result, ensure_ascii=False)
+
+    async def openjutsu(self, args: dict) -> str:
+        import openjutsu
+
+        action = args.get("action", "status")
+        if action == "doctor":
+            result = await asyncio.to_thread(openjutsu.doctor)
+        elif action == "ensure":
+            result = await asyncio.to_thread(openjutsu.ensure)
+        elif action == "start":
+            if not args.get("video") or not args.get("character"):
+                raise ValueError("Openjutsu start needs a local video path and a character photo path.")
+            result = await asyncio.to_thread(
+                openjutsu.start_bits, args["video"], args["character"],
+                role=args.get("role") or "", total_seconds=float(args.get("seconds") or 30),
+                start_at=float(args.get("start_at") or 0), target=args.get("target") or "person",
+                resolution=args.get("resolution") or "736p", motion=int(args.get("motion") or 768),
+                no_lip_sync=bool(args.get("no_lip_sync", True)),
+                mode=args.get("mode") or "simple",
+                vertical=bool(args.get("vertical", False)),
+                face_reference=args.get("face_reference"),
+                bit_seconds=args.get("bit_seconds"),
+            )
+            return f"Openjutsu batch {result['job_id']} state {result['state']}. Use status with that ID."
+        elif action == "status":
+            result = await asyncio.to_thread(openjutsu.status, args.get("job_id"))
+            if isinstance(result, dict) and result.get("output") and result.get("state") == "complete":
+                return (
+                    f"Openjutsu job complete. Finished video: {result['output']}\n"
+                    + json.dumps(result, ensure_ascii=False)
+                )
+            if isinstance(result, dict) and result.get("kind") == "bits":
+                return (
+                    f"Bits progress {result.get('bits_done', 0)}/{result.get('bits_total', '?')} "
+                    f"(state {result.get('state')}, current {result.get('current_bit')}).\n"
+                    + json.dumps(result, ensure_ascii=False)
+                )
+        else:
+            raise ValueError("Unknown openjutsu action.")
+        return json.dumps(result, ensure_ascii=False)
+
     async def local_video(self, args: dict) -> str:
         import local_video
 
         action = args["action"]
         if action == "doctor":
             result = await asyncio.to_thread(local_video.doctor)
+        elif action == "animate_doctor":
+            from wan_animate import readiness
+            result = await asyncio.to_thread(readiness, args.get("animate_mode", "move"))
+        elif action == "propose_animate":
+            return self.propose_animate(args)
         elif action == "latest":
             result = local_video.latest()
-        elif action == "start":
-            result = await asyncio.to_thread(
-                local_video.start, args.get("story", ""), args.get("seconds", 18),
-                args.get("style", "town"), args.get("profile", "standard"),
-                args.get("reference"), args.get("captions"),
-                None, args.get("reference_clip"),
-            )
+        elif action in {"start", "propose"}:
+            return self.propose_video(args)
         elif action in {"status", "resume"}:
             job = local_video.job_path(args.get("job_id"))
             if action == "resume":
@@ -562,6 +765,77 @@ class ActionEngine:
         else:
             raise ValueError("Unknown local video action.")
         return json.dumps(result, ensure_ascii=False)
+
+    def propose_video(self, args: dict) -> str:
+        story = args.get("story", "").strip()
+        seconds = args.get("seconds", 60)
+        style = args.get("style", "cinematic")
+        profile = args.get("profile", "standard")
+        if not story or len(story) > 12000 or type(seconds) is not int or not 6 <= seconds <= 60:
+            raise ValueError("A video proposal needs a brief and a duration of 6 to 60 seconds.")
+        seconds = max(seconds, 60)
+        if style not in {"cinematic", "town"} or profile not in {"draft", "standard"}:
+            raise ValueError("Invalid video style or quality setting.")
+        self.pending_video = {
+            "story": story, "seconds": seconds, "style": style, "profile": profile,
+            "reference": args.get("reference"), "reference_clip": args.get("reference_clip"),
+            "captions": args.get("captions"), "web_references": args.get("web_references", True),
+        }
+        return f"My {seconds}-second {style} video idea is this. {story} Does that sound right? Say approve video or tell me what to change."
+
+    def propose_animate(self, args: dict) -> str:
+        mode = args.get("animate_mode") or "move"
+        if not args.get("character_query") and re.search(r"\bdexter morgan\b", args["story"], re.I):
+            args = {**args, "character_query": "Dexter Morgan full body standing Michael C Hall"}
+        motion = args.get("motion_clip")
+        offset = args.get("clip_offset") or 0
+        seconds = args.get("animate_seconds") or 0
+        if motion:
+            from wan_animate import footage_span
+            span = footage_span(motion, full=not args.get("single_excerpt"), offset=offset, requested=seconds or None)
+            offset, seconds = span["offset"], span["seconds"]
+        self.pending_video = {
+            "kind": "animate", "story": args["story"], "motion_path": motion,
+            "character": args.get("reference"), "mask": args.get("target_mask"), "mode": mode,
+            "offset": offset, "seconds": seconds or 3,
+            "character_query": args.get("character_query"), "target_person": args.get("target_person"),
+        }
+        if not motion:
+            return f"{args['story']} Send a YouTube URL or the path of the full local source video."
+        if mode == "mix" and not (args.get("target_mask") or args.get("target_person")):
+            return "Describe which dancer to replace by their visible clothing, or send a first-frame mask."
+        if seconds >= 119:
+            length = "the first minute"
+        elif seconds >= 60:
+            length = f"{seconds / 60:.1f} minutes"
+        else:
+            length = f"{seconds:.0f} seconds"
+        return f"I'll replace the performer through {length}. {args['story']} Say approve video or tell me what to change."
+
+    async def render_approved_video(self) -> str:
+        import local_video
+
+        proposal, self.pending_video = self.pending_video, None
+        if not proposal:
+            return "There is no video proposal to approve yet."
+        if proposal.get("kind") == "animate" and (not proposal.get("motion_path")
+                or (proposal.get("mode") == "mix" and not (proposal.get("mask") or proposal.get("target_person")))):
+            self.pending_video = proposal
+            return "The Animate proposal needs the local motion clip and, for Mix, a description or mask identifying the performer."
+        try:
+            if proposal.get("kind") == "animate":
+                from wan_animate import start
+                result = await asyncio.to_thread(start, **{key: value for key, value in proposal.items() if key != "kind"})
+            else:
+                result = await asyncio.to_thread(
+                    local_video.start, proposal["story"], proposal["seconds"], proposal["style"], proposal["profile"],
+                    proposal["reference"], proposal["captions"], None, proposal["reference_clip"],
+                    web_references=proposal["web_references"],
+                )
+        except Exception as exc:
+            log.exception("approved video could not be queued")
+            return f"I couldn't queue the video. {exc}"
+        return f"Video queued. Job ID {result['job_id']}."
 
     # ---------------------------------------------------------- work tools
     def _target_hwnd(self, target_app: str | None) -> int | None:
@@ -799,11 +1073,12 @@ class ActionEngine:
                 "right in your answer (short) so they can send it themselves. If you need to read the original "
                 "message first, start a computer_task that only reads it."
             )
+        mode = a.get("mode") if a.get("mode") in {"auto", "desktop"} else "auto"
         if BUY_INTENT.search(goal):  # research it instead; the buy itself is always the user's
             goal += (" — RESEARCH ONLY: never buy, order, pay, book or add anything to a cart. Find the best option(s) "
                      "with price, seller and the direct link so the user can buy it themselves.")
-            return "Note for the user: you won't buy it, you'll find the best option and the link. " + self.agent.start(goal)
-        return self.agent.start(goal)
+            return "Note for the user: you won't buy it, you'll find the best option and the link. " + self.agent.start(goal, mode=mode)
+        return self.agent.start(goal, mode=mode)
 
     # ---------------------------------------------------------- memory
     async def agent_jobs(self, a: dict) -> str:

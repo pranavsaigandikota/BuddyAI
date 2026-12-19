@@ -18,7 +18,7 @@ FILES = {
 CHUNK = 64 * 1024 ** 2
 
 
-def install(name, size, digest):
+def install(name, size, digest, url=None):
     target = ROOT / name
     if target.is_file():
         with target.open("rb") as source:
@@ -35,8 +35,8 @@ def install(name, size, digest):
         if part.exists() and part.stat().st_size == length:
             return part
         result = subprocess.run([
-            "curl.exe", "-fLsS", "--retry", "3", "--max-time", "110", "--range",
-            f"{start}-{end}", "-w", "%{http_code}", "-o", str(part), BASE + name,
+            "curl.exe", "-fLsS", "--retry", "3", "--max-time", "300", "--range",
+            f"{start}-{end}", "-w", "%{http_code}", "-o", str(part), url or BASE + name,
         ], check=True, capture_output=True, text=True)
         if result.stdout != "206" or part.stat().st_size != length:
             part.unlink(missing_ok=True)

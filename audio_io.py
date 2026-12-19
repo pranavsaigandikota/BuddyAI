@@ -1,6 +1,7 @@
 """Low-latency voice I/O.
 
-Input:  mic (16 kHz, 32 ms frames) -> openWakeWord "hey jarvis" + Silero VAD (CPU/ONNX)
+Input:  mic (16 kHz, 32 ms frames) -> wake detect (phrase/STT on AUDIO.wake_word, or
+        openWakeWord when wake_model is a model id/path) + Silero VAD (CPU/ONNX)
         -> endpointing -> faster-whisper distil-large-v3 (CUDA int8_float16).
 Output: sentence queue -> F5-TTS zero-shot clone (reference cached on GPU once)
         -> callback-driven playback that can be cut instantly (barge-in / Stop button).
@@ -8,7 +9,7 @@ Output: sentence queue -> F5-TTS zero-shot clone (reference cached on GPU once)
 Barge-in without an echo canceller: while JARVIS talks we learn how loud its own
 voice is in the mic (echo coupling) and only treat speech as an interruption when the
 mic is clearly louder than that echo *and* VAD is confident for ~260 ms. Saying the
-wake word always interrupts.
+wake word always interrupts (phrase mode: short VAD clip + STT while speaking).
 """
 from __future__ import annotations
 
@@ -29,12 +30,20 @@ from core import Status, bus, settings, state
 
 log = logging.getLogger("jarvis.audio")
 
-WAKE_PREFIX = re.compile(r"^\s*((hey|hi|ok|okay|yo)[\s,]+)?jarvis[\s,.!?:;-]*", re.I)
+_WAKE = r"[\s,]+".join(re.escape(word) for word in AUDIO.wake_word.split())
+# Allow punctuation between wake-phrase words, e.g. "Hey, Jarvis".
+WAKE_PREFIX = re.compile(rf"^\s*((hey|hi|ok|okay|yo)[\s,]+)?{_WAKE}\b[\s,.!?:;-]*", re.I)
+PHRASE_WAKE = (AUDIO.wake_model or "phrase").strip().lower() in {"", "phrase", "stt"}
 HALLUCINATIONS = {
-    "", "you", "thank you", "thanks for watching", "bye", "okay", "thank you for watching",
-    "subtitles by the amara.org community",
+    "", "you", "thank you", "thanks for watching", "bye", "okay", "ok", "oh", "ah", "um", "uh",
+    "thank you for watching", "subtitles by the amara.org community", "thanks for watching.",
+    "i'm sorry", "i'm sorry.", "hmm", "mm", "mhm",
 }
 _VOICE_SWITCH = object()
+_ENROLL_VOICE = re.compile(
+    r"\b(this is my voice|learn my voice|enroll my voice|remember my voice|lock onto my voice)\b",
+    re.I,
+)
 
 
 # ============================================================================ text-to-speech
@@ -46,6 +55,23 @@ def clean_for_speech(text: str) -> str:
     text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)
     text = text.replace("&", " and ").replace("->", " to ").replace("=>", " to ")
     return re.sub(r"\s+", " ", text).strip()
+
+
+def bounded_speech(text: str, max_bytes: int):
+    """Keep F5 inputs bounded even when punctuation is missing for a long stretch."""
+    part = ""
+    for word in text.split():
+        if part and len(f"{part} {word}".encode()) > max_bytes:
+            yield part
+            part = ""
+        while len(word.encode()) > max_bytes:
+            cut = len(word.encode()[:max_bytes].decode(errors="ignore"))
+            yield word[:cut]
+            word = word[cut:]
+        if word:
+            part = f"{part} {word}" if part else word
+    if part:
+        yield part
 
 
 class F5Voice:
@@ -100,27 +126,31 @@ class F5Voice:
         log.info("voice reference: %s (%.1fs)", wav.name, ref_dur)
 
     def synth(self, text: str) -> np.ndarray:
-        torch = self.torch
         out = []
         for piece in self._chunk(text, max_chars=self.max_chars):
-            gen_len = len(piece.encode())
-            ref_tlen = len(self.ref_text.encode())
-            duration = self.ref_len + int(self.ref_len / ref_tlen * gen_len / VOICE.speed)
-            with torch.inference_mode():
-                mel, _ = self.model.sample(
-                    cond=self.cond,
-                    text=self._pinyin([self.ref_text + piece]),
-                    duration=duration,
-                    steps=VOICE.nfe_step,
-                    cfg_strength=VOICE.cfg_strength,
-                    sway_sampling_coef=-1,
-                )
-                mel = mel.to(torch.float32)[:, self.ref_len :, :].permute(0, 2, 1)
-                wav = self.vocoder.decode(mel)
-                if self.ref_rms < self.target_rms:
-                    wav = wav * self.ref_rms / self.target_rms
-            out.append(wav.squeeze().float().cpu().numpy())
+            for part in bounded_speech(piece, self.max_chars):
+                out.append(self._synth_piece(part))
         return np.concatenate(out) if out else np.zeros(0, np.float32)
+
+    def _synth_piece(self, piece: str) -> np.ndarray:
+        torch = self.torch
+        gen_len = len(piece.encode())
+        ref_tlen = len(self.ref_text.encode())
+        duration = self.ref_len + int(self.ref_len / ref_tlen * gen_len / VOICE.speed * 1.12)
+        with torch.inference_mode():
+            mel, _ = self.model.sample(
+                cond=self.cond,
+                text=self._pinyin([self.ref_text + piece]),
+                duration=duration,
+                steps=VOICE.nfe_step,
+                cfg_strength=VOICE.cfg_strength,
+                sway_sampling_coef=-1,
+            )
+            mel = mel.to(torch.float32)[:, self.ref_len :, :].permute(0, 2, 1)
+            wav = self.vocoder.decode(mel)
+            if self.ref_rms < self.target_rms:
+                wav = wav * self.ref_rms / self.target_rms
+        return wav.squeeze().float().cpu().numpy()
 
 
 class SapiVoice:
@@ -160,6 +190,7 @@ class Speaker:
         self._chunk_pos = 0
         self._lock = threading.Lock()
         self.turn = 0
+        self._cancelled_through = 0
         self._open_turns: set[int] = set()
         self._pending = 0
         self.playing = False
@@ -199,9 +230,11 @@ class Speaker:
 
     def say(self, text: str, turn: int) -> None:
         text = clean_for_speech(text)
-        if not text or not settings.tts_enabled or turn != self.turn:
+        if not text or not settings.tts_enabled:
             return
         with self._lock:
+            if turn <= self._cancelled_through:
+                return
             self._pending += 1
             self.recent_spoken.append((time.time(), text))
         self._text_q.put((turn, text))
@@ -214,7 +247,7 @@ class Speaker:
     def stop(self) -> None:
         """Cut speech now and drop everything queued."""
         with self._lock:
-            self.turn += 1
+            self._cancelled_through = self.turn
             self._open_turns.clear()
             self._chunks.clear()
             self._chunk_pos = 0
@@ -253,7 +286,7 @@ class Speaker:
                         log.exception("voice switch failed")
                         bus.emit("toast", f"Couldn't load voice '{text}': {e}")
                 continue
-            if turn != self.turn:
+            if turn <= self._cancelled_through:
                 continue
             t0 = time.perf_counter()
             try:
@@ -263,8 +296,10 @@ class Speaker:
                 wav = np.zeros(0, np.float32)
             log.debug("tts %.0f ms for %d chars", (time.perf_counter() - t0) * 1000, len(text))
             with self._lock:
+                if turn <= self._cancelled_through:
+                    continue
                 self._pending = max(0, self._pending - 1)
-                if turn == self.turn and wav.size:
+                if wav.size:
                     self._chunks.append(np.clip(wav, -1, 1).astype(np.float32))
                     self._chunks.append(np.zeros(int(24000 * 0.12), np.float32))
             self._maybe_done()
@@ -317,10 +352,13 @@ class Listener(threading.Thread):
         self.armed_by = "wake"
         self.armed_until = 0.0
         self.follow_up_until = 0.0
+        self._rec_needs_wake = False  # phrase mode: this clip must start with wake_word
         self.echo_coupling = 1.5            # conservative until learned from real playback
         self._echo_ratios: deque[float] = deque(maxlen=400)
         self.pb_env = 0.0
         self.level = 0.0
+        self._noise_rms = AUDIO.speech_rms_min / 3
+        self._reject_until = 0.0            # cooldown after ignored ambient / no-wake clips
         self._stt_q: queue.Queue = queue.Queue()
         bus.on("setting:mic_enabled", self._on_mic_toggle)
         bus.on("speech_done", lambda _: self._open_follow_up())
@@ -329,14 +367,19 @@ class Listener(threading.Thread):
     def load(self) -> None:
         import torch  # noqa: F401  (loads cuDNN/cuBLAS DLLs that CTranslate2 needs)
         from faster_whisper import WhisperModel
-        from openwakeword.model import Model as WakeModel
         from silero_vad import load_silero_vad
 
         bus.emit("boot", "Loading ears (wake word, VAD, Whisper)...")
         t0 = time.perf_counter()
         self.vad = load_silero_vad(onnx=True)
         self.torch = torch
-        self.wake = WakeModel(wakeword_models=[AUDIO.wake_model], inference_framework="onnx")
+        self.wake = None
+        if not PHRASE_WAKE:
+            from openwakeword.model import Model as WakeModel
+            self.wake = WakeModel(wakeword_models=[AUDIO.wake_model], inference_framework="onnx")
+            log.info("openWakeWord model: %s", AUDIO.wake_model)
+        else:
+            log.info("phrase wake word: %r (STT match; no openWakeWord model)", AUDIO.wake_word)
         self.stt = WhisperModel(AUDIO.stt_model, device=AUDIO.stt_device, compute_type=AUDIO.stt_compute_type)
         list(self.stt.transcribe(np.zeros(16000, np.float32), language=AUDIO.stt_language, beam_size=1)[0])
         log.info("speech input ready in %.1fs", time.perf_counter() - t0)
@@ -383,13 +426,16 @@ class Listener(threading.Thread):
     # ---------------------------------------------------------------- state machine
     def arm(self, seconds: float | None = None, by: str = "wake") -> None:
         """Listen for a command without the wake word (wake / push-to-talk / follow-up)."""
+        if not settings.mic_enabled or self._stream is None:
+            state.set_status(Status.IDLE, "Microphone unavailable")
+            return
         self.armed_by = by
+        self.armed_until = time.monotonic() + (seconds or AUDIO.no_speech_timeout_s)
         self.mode = "armed"
-        self.armed_until = time.time() + (seconds or AUDIO.no_speech_timeout_s)
         state.set_status(Status.LISTENING)
 
     def _open_follow_up(self) -> None:
-        if settings.mic_enabled and self.mode != "recording":
+        if AUDIO.follow_up_window_s > 0 and settings.mic_enabled and self.mode != "recording":
             self.follow_up_until = time.time() + AUDIO.follow_up_window_s
             self.arm(AUDIO.follow_up_window_s, by="follow_up")
             if self.speaker.last_audio_end and time.time() - self.speaker.last_audio_end < 2:
@@ -403,12 +449,38 @@ class Listener(threading.Thread):
         preroll: deque[np.ndarray] = deque(maxlen=pad_frames)
         wake_buf = np.zeros(0, np.int16)
         rec: list[np.ndarray] = []
-        silence_ms = speech_ms = 0.0
+        silence_ms = speech_ms = start_ms = 0.0
         barge_ms = 0.0
         frame_ms = AUDIO.frame_samples * 1000 / AUDIO.sample_rate
 
+        last_frame_at = time.monotonic()
         while True:
-            frame = self._frames.get()
+            try:
+                frame = self._frames.get(timeout=0.2)
+            except queue.Empty:
+                frame = None
+            clock = time.monotonic()
+            if self.mode == "armed" and clock >= self.armed_until:
+                self.mode = "idle"
+                start_ms = 0.0
+                preroll.clear()
+                if state.status == Status.LISTENING:
+                    state.set_status(Status.IDLE)
+                    if self.armed_by != "follow_up":
+                        bus.emit("listen_timeout", None)
+            if frame is None:
+                if self.mode == "recording" and clock - last_frame_at >= 1.0:
+                    self.mode = "idle"
+                    rec.clear()
+                    preroll.clear()
+                    self.vad.reset_states()
+                    if state.status == Status.LISTENING:
+                        state.set_status(Status.IDLE, "Microphone signal interrupted")
+                continue
+            last_frame_at = clock
+            if not settings.mic_enabled:
+                preroll.clear()
+                continue
             now = time.time()
             rms = float(np.sqrt(np.mean(frame**2)))
             self.level = 0.8 * self.level + 0.2 * rms
@@ -418,33 +490,39 @@ class Listener(threading.Thread):
             talking = self.speaker.busy
             deaf = talking or (now - self.speaker.last_audio_end) < AUDIO.post_speech_deaf_s
 
-            # --- wake word (always running; the reliable way to interrupt)
-            wake_buf = np.concatenate([wake_buf, (frame * 32767).astype(np.int16)])
-            woke = False
-            threshold = AUDIO.wake_threshold_while_speaking if talking else AUDIO.wake_threshold
-            while wake_buf.size >= 1280:
-                chunk, wake_buf = wake_buf[:1280], wake_buf[1280:]
-                score = self.wake.predict(chunk).get(AUDIO.wake_model, 0.0)
-                if score >= threshold:
-                    woke = True
-            if woke and self.mode != "recording":
-                self.wake.reset()
-                if talking:
-                    self.speaker.stop()
-                    bus.emit("barge_in", "wake")
-                bus.emit("wake", None)
-                self.arm()
-                preroll.clear()
-                continue
+            # --- openWakeWord path (skipped in phrase/STT wake mode)
+            if self.wake is not None:
+                wake_buf = np.concatenate([wake_buf, (frame * 32767).astype(np.int16)])
+                woke = False
+                threshold = AUDIO.wake_threshold_while_speaking if talking else AUDIO.wake_threshold
+                while wake_buf.size >= 1280:
+                    chunk, wake_buf = wake_buf[:1280], wake_buf[1280:]
+                    score = self.wake.predict(chunk).get(AUDIO.wake_model, 0.0)
+                    if score >= threshold:
+                        woke = True
+                if woke and self.mode != "recording":
+                    self.wake.reset()
+                    if talking:
+                        self.speaker.stop()
+                        bus.emit("barge_in", "wake")
+                    bus.emit("wake", None)
+                    self.arm()
+                    preroll.clear()
+                    continue
 
             if deaf and self.mode != "recording" and not self.speaker.playing:
                 preroll.clear()
                 barge_ms = 0.0
                 continue
 
-            # --- optional barge-in by voice while JARVIS is talking (headset users)
+            if self.mode != "recording" and self._stt_q.unfinished_tasks:
+                preroll.clear()
+                continue
+
+            # --- while speaking: voice barge-in (optional) or phrase-wake hunt
             if self.speaker.playing and self.mode != "recording":
-                if not AUDIO.barge_in_by_voice:
+                hunt_wake = PHRASE_WAKE and settings.wake_word_required
+                if not AUDIO.barge_in_by_voice and not hunt_wake:
                     preroll.clear()
                     continue
                 self.pb_env = max(self.speaker.playback_rms, self.pb_env * 0.85)
@@ -453,81 +531,177 @@ class Listener(threading.Thread):
                 if len(self._echo_ratios) >= 20:
                     self.echo_coupling = float(np.percentile(self._echo_ratios, 80))
                 loud = rms > max(0.02, AUDIO.barge_in_echo_ratio * self.echo_coupling * self.pb_env)
-                barge_ms = barge_ms + frame_ms if (prob >= AUDIO.barge_in_vad and loud) else 0.0
+                speechish = prob >= AUDIO.barge_in_vad and (loud or hunt_wake)
+                barge_ms = barge_ms + frame_ms if speechish else 0.0
                 preroll.append(frame)
                 if barge_ms >= AUDIO.barge_in_ms:
-                    log.info("barge-in (voice)")
-                    self.speaker.stop()
-                    bus.emit("barge_in", "voice")
+                    if AUDIO.barge_in_by_voice and not hunt_wake:
+                        log.info("barge-in (voice)")
+                        self.speaker.stop()
+                        bus.emit("barge_in", "voice")
+                        needs_wake = False
+                    else:
+                        # Confirm wake word via STT before treating as interrupt.
+                        needs_wake = True
                     rec, speech_ms, silence_ms, barge_ms = list(preroll), barge_ms, 0.0, 0.0
                     for _ in range(min(len(self._echo_ratios), 12)):
                         self._echo_ratios.pop()  # the user's own voice isn't echo
                     self.mode = "recording"
-                    state.set_status(Status.LISTENING)
+                    self._rec_needs_wake = needs_wake
+                    if not needs_wake:
+                        state.set_status(Status.LISTENING)
                 continue
             barge_ms = 0.0
 
-            listening_open = (not settings.wake_word_required) or self.mode == "armed"
-            if self.mode == "armed" and now > self.armed_until and settings.wake_word_required:
-                self.mode = "idle"
-                if state.status == Status.LISTENING:
-                    state.set_status(Status.IDLE)
-                    if self.armed_by != "follow_up":
-                        bus.emit("listen_timeout", None)
-                listening_open = False
-
+            # Phrase wake: VAD-record while idle, then require wake_word in the transcript.
+            listening_open = (
+                (not settings.wake_word_required)
+                or self.mode == "armed"
+                or (PHRASE_WAKE and self.mode == "idle")
+            )
+            # Learn the room floor only from non-speech, never from the user's voice.
+            if prob < 0.2 and not talking:
+                self._noise_rms = 0.98 * self._noise_rms + 0.02 * rms
+            energy_floor = max(AUDIO.speech_rms_min, self._noise_rms * 2.5)
+            loud_enough = rms >= energy_floor
+            # Don't open a new clip while we're already handling one (or thinking/acting).
+            busy_turn = state.status in (
+                Status.TRANSCRIBING, Status.THINKING, Status.SPEAKING,
+            )
             if self.mode != "recording":
                 preroll.append(frame)
-                if listening_open and prob >= AUDIO.vad_threshold:
+                if now < self._reject_until or busy_turn or self._stt_q.unfinished_tasks:
+                    start_ms = 0.0
+                    continue
+                # After an explicit wake or push-to-talk, let softer speech start the command.
+                start_thr = (
+                    AUDIO.vad_threshold - 0.12 if self.mode == "armed" else AUDIO.idle_vad_threshold
+                )
+                start_ms = start_ms + frame_ms if listening_open and loud_enough and prob >= start_thr else 0.0
+                if start_ms >= AUDIO.speech_start_ms:
+                    self._rec_needs_wake = (
+                        PHRASE_WAKE and settings.wake_word_required and self.mode == "idle"
+                    )
                     self.mode = "recording"
-                    rec, speech_ms, silence_ms = list(preroll), frame_ms, 0.0
-                    state.set_status(Status.LISTENING)
+                    rec, speech_ms, silence_ms = list(preroll), start_ms, 0.0
+                    start_ms = 0.0
+                    if not self._rec_needs_wake:
+                        state.set_status(Status.LISTENING)
                 continue
 
-            # --- recording
+            # --- recording: count speech only when VAD + energy agree (filters room chatter)
             rec.append(frame)
-            if prob >= AUDIO.vad_threshold - 0.15:
+            cont_thr = AUDIO.vad_threshold - 0.1
+            if loud_enough and prob >= cont_thr:
                 speech_ms += frame_ms
                 silence_ms = 0.0
             else:
                 silence_ms += frame_ms
             total_s = len(rec) * frame_ms / 1000
-            if silence_ms >= AUDIO.end_silence_ms or total_s >= AUDIO.max_utterance_s:
-                self.mode = "idle" if settings.wake_word_required else "armed"
-                self.armed_until = now + AUDIO.no_speech_timeout_s
+            needs_wake = getattr(self, "_rec_needs_wake", False)
+            max_s = AUDIO.max_wake_utterance_s if needs_wake else AUDIO.max_utterance_s
+            # Once you've said something, a short pause ends the turn → reply (don't hang on noise).
+            end_sil = AUDIO.end_silence_ms
+            if silence_ms >= end_sil or total_s >= max_s:
+                self._rec_needs_wake = False
+                self.mode = "idle"
                 self.vad.reset_states()
                 preroll.clear()
-                if speech_ms >= 250:
-                    self._stt_q.put(np.concatenate(rec))
-                    state.set_status(Status.TRANSCRIBING)
+                if speech_ms >= AUDIO.min_speech_ms:
+                    if not needs_wake:
+                        state.set_status(Status.TRANSCRIBING)
+                    self._stt_q.put((np.concatenate(rec), needs_wake))
                 else:
-                    state.set_status(Status.IDLE)
+                    self._reject_until = now + AUDIO.reject_cooldown_s
+                    if not needs_wake:
+                        state.set_status(Status.IDLE)
                 rec = []
 
     # ---------------------------------------------------------------- STT
     def _stt_loop(self) -> None:
+        previous = False
         while True:
-            audio = self._stt_q.get()
+            if previous:
+                self._stt_q.task_done()
+            item = self._stt_q.get()
+            previous = True
+            if isinstance(item, tuple):
+                audio, needs_wake = item
+            else:
+                audio, needs_wake = item, False
             t0 = time.perf_counter()
             try:
                 segments, _info = self.stt.transcribe(
-                    audio, language=AUDIO.stt_language, beam_size=1, vad_filter=False, without_timestamps=True,
-                    condition_on_previous_text=False, initial_prompt="Jarvis,",
+                    audio, language=AUDIO.stt_language, beam_size=3, vad_filter=True, without_timestamps=False,
+                    condition_on_previous_text=False, initial_prompt=f"{AUDIO.wake_word},",
+                    no_speech_threshold=0.45, compression_ratio_threshold=2.4,
                 )
-                segs = [s for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
-                text = " ".join(s.text.strip() for s in segs).strip()
-                doubtful = not segs or max(s.no_speech_prob for s in segs) > 0.3 or min(s.avg_logprob for s in segs) < -0.8
+                # Drop low-confidence / noise segments so other voices & TV don't become commands.
+                segs = [
+                    s for s in segments
+                    if s.no_speech_prob <= 0.55 and s.avg_logprob >= -1.15 and len(s.text.strip()) > 0
+                ]
+                raw = " ".join(s.text.strip() for s in segs).strip()
+                doubtful = (
+                    not segs
+                    or segs[0].no_speech_prob > 0.35
+                    or segs[0].avg_logprob < -0.95
+                )
             except Exception:
                 log.exception("transcription failed")
-                text, doubtful = "", True
-            text = WAKE_PREFIX.sub("", text).strip()
-            log.info("stt %.0f ms (%.1fs audio): %r", (time.perf_counter() - t0) * 1000, audio.size / 16000, text)
-            # Whisper invents "Thank you." etc. from noise; only trust those phrases when it is confident.
-            hallucination = text.lower().strip(" .!?") in HALLUCINATIONS and doubtful
-            if hallucination or len(text) < 2 or self._is_self_echo(text):
+                raw, doubtful = "", True
+            # Ambient candidates are private: no UI, light, sound, or speaker learning.
+            if needs_wake and (not WAKE_PREFIX.match(raw) or doubtful or self._is_self_echo(raw)):
+                self._reject_until = time.time() + 0.25
+                continue
+            # Validate identity before wake/interrupt or enrollment side effects.
+            try:
+                from voiceprint import gate
+                accept, why = gate.evaluate(audio, said_wake=bool(WAKE_PREFIX.match(raw)) and not doubtful)
+            except Exception:
+                log.exception("speaker verification failed")
+                accept, why = False, "speaker verification unavailable"
+            if not accept:
+                log.info("voice filter dropped clip (%s)", why)
+                self._reject_until = time.time() + AUDIO.reject_cooldown_s
                 if state.status == Status.TRANSCRIBING:
                     state.set_status(Status.IDLE)
                 continue
+            if needs_wake:
+                if self.speaker.busy:
+                    self.speaker.stop()
+                    bus.emit("barge_in", "wake")
+                bus.emit("wake", None)
+                state.set_status(Status.TRANSCRIBING)
+                text = WAKE_PREFIX.sub("", raw).strip()
+                log.info(
+                    "stt %.0f ms (%.1fs audio): wake %r -> %r",
+                    (time.perf_counter() - t0) * 1000, audio.size / 16000, raw, text,
+                )
+                if len(text) < 2:
+                    self.arm()
+                    continue
+            else:
+                text = WAKE_PREFIX.sub("", raw).strip()
+                log.info("stt %.0f ms (%.1fs audio): %r", (time.perf_counter() - t0) * 1000, audio.size / 16000, text)
+                if doubtful and len(text) < 12:
+                    log.info("ignored weak follow-up: %r", text)
+                    self._reject_until = time.time() + AUDIO.reject_cooldown_s
+                    if state.status == Status.TRANSCRIBING:
+                        state.set_status(Status.IDLE)
+                    continue
+            # Whisper invents "Thank you." etc. from noise — never act on those.
+            cleaned = text.lower().strip(" .!?")
+            if cleaned in HALLUCINATIONS or len(text) < 2 or self._is_self_echo(text):
+                log.info("ignored junk/echo: %r", text)
+                self._reject_until = time.time() + AUDIO.reject_cooldown_s
+                if state.status == Status.TRANSCRIBING:
+                    state.set_status(Status.IDLE)
+                continue
+            if _ENROLL_VOICE.search(text):
+                text = _ENROLL_VOICE.sub("", text).strip(" ,.")
+                if len(text) < 2:
+                    text = f"Explain briefly that voice learning is active; ask me to say a few clear sentences starting with {AUDIO.wake_word}."
             self.on_utterance(text)
 
     def _is_self_echo(self, heard: str) -> bool:

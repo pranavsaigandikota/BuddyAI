@@ -1,12 +1,14 @@
-"""Govee bulb as JARVIS's status light, synced to the voice.
+"""Govee bulbs as JARVIS's status lights, synced to the voice and thinking light show.
 
 Backends, tried in order:
-1. LAN (UDP 4001/4002/4003, needs "LAN Control" on in the Govee app) - fast enough for sound sync.
+1. LAN (UDP 4001/4002/4003, needs "LAN Control" on in the Govee app) - fast enough for sound sync & light shows.
 2. Govee cloud API (key in GOVEE_API_KEY or data/light.json "api_key") - status colours only, no sound sync.
 3. Nothing reachable: an on-screen edge glow (``light_frame`` events, drawn by the HUD) takes its place,
-   and the bulb is retried every minute.
+   and the bulbs are retried every minute.
 
-When JARVIS goes back to idle the bulb returns to whatever it showed before (or follows the screen
+Supports multiple Govee bulbs simultaneously (saved under ``bulbs`` in data/light.json) and runs a
+multi-bulb chasing/color-shifting light show while JARVIS is thinking.
+When JARVIS goes back to idle each bulb returns to whatever it showed before (or follows the screen
 if "ambient screen sync" is on).
 """
 from __future__ import annotations
@@ -17,6 +19,7 @@ import math
 import os
 import re
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -42,6 +45,12 @@ STATE_RGB = {  # same colours as the tray orb
     Status.SPEAKING: (76, 201, 255),
     Status.ERROR: (255, 92, 92),
 }
+THINKING_PALETTE = (
+    (143, 124, 255),  # violet
+    (50, 210, 255),   # electric cyan
+    (210, 80, 255),   # magenta
+    (76, 175, 255),   # arc blue
+)
 AGENT_RGB = (255, 159, 67)  # background agent team at work while JARVIS is otherwise idle
 WAKE_RGB = (200, 245, 255)
 DONE_RGB = (54, 224, 122)
@@ -97,18 +106,35 @@ def _local_ipv4s() -> list[str]:
     return sorted(ip for ip in ips if not ip.startswith(("127.", "169.254.")))
 
 
+def _lerp_rgb(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    t = max(0.0, min(1.0, t))
+    return (
+        round(a[0] + (b[0] - a[0]) * t),
+        round(a[1] + (b[1] - a[1]) * t),
+        round(a[2] + (b[2] - a[2]) * t),
+    )
+
+
+def _palette_color(palette: tuple[tuple[int, int, int], ...], phase: float) -> tuple[int, int, int]:
+    n = len(palette)
+    pos = phase % n
+    i0 = int(pos) % n
+    i1 = (i0 + 1) % n
+    return _lerp_rgb(palette[i0], palette[i1], pos - int(pos))
+
+
 # ============================================================================ backends
-class LanBulb:
-    realtime = True
-    name = "LAN"
+class LanHub:
+    """Single shared UDP 4002 socket for discovering and talking to any number of Govee LAN bulbs."""
 
     def __init__(self) -> None:
-        self.ip = ""
-        self.device = ""
-        self.sku = ""
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._sock.bind(("", 4002))
+        try:
+            self._sock.bind(("", 4002))
+        except OSError as e:
+            log.warning("UDP 4002 busy (%s); using ephemeral port for LAN send", e)
+            self._sock.bind(("", 0))
         self._sock.settimeout(0.5)
         for ip in _local_ipv4s():
             try:
@@ -155,22 +181,7 @@ class LanBulb:
             time.sleep(0.5)
         return list(self._scan.values())
 
-    def connect(self, ip: str, device: str = "") -> bool:
-        """Use the saved bulb; if it moved (new DHCP address) find it again by its device id."""
-        if ip and self._probe(ip):
-            self.ip, self.device = ip, device or self.device
-            return True
-        for d in self.discover():
-            if not device or d.get("device") == device:
-                if self._probe(d["ip"]):
-                    self.ip, self.device, self.sku = d["ip"], d.get("device", ""), d.get("sku", "")
-                    return True
-        return False
-
-    def _probe(self, ip: str) -> bool:
-        return self._read(ip, 1.2) is not None
-
-    def _read(self, ip: str, timeout: float) -> dict | None:
+    def read(self, ip: str, timeout: float = 1.0) -> dict | None:
         asked = time.time()
         try:
             self._sock.sendto(_packet("devStatus", {}), (ip, 4003))
@@ -183,24 +194,42 @@ class LanBulb:
             time.sleep(0.03)
         return None
 
-    def read(self) -> dict | None:
-        return self._read(self.ip, 1.0)
+    def send(self, ip: str, cmd: str, data: dict) -> None:
+        self._sock.sendto(_packet(cmd, data), (ip, 4003))
 
-    def _send(self, cmd: str, data: dict) -> None:
-        self._sock.sendto(_packet(cmd, data), (self.ip, 4003))
+
+class LanBulb:
+    realtime = True
+    name = "LAN"
+
+    def __init__(self, hub: LanHub, ip: str = "", device: str = "", sku: str = "") -> None:
+        self._hub = hub
+        self.ip = ip
+        self.device = device
+        self.sku = sku
+
+    @property
+    def id(self) -> str:
+        return self.device or self.ip
+
+    def probe(self, timeout: float = 1.2) -> bool:
+        return bool(self.ip and self._hub.read(self.ip, timeout) is not None)
+
+    def read(self) -> dict | None:
+        return self._hub.read(self.ip, 1.0) if self.ip else None
 
     def power(self, on: bool) -> None:
-        self._send("turn", {"value": 1 if on else 0})
+        self._hub.send(self.ip, "turn", {"value": 1 if on else 0})
 
     def brightness(self, pct: int) -> None:
-        self._send("brightness", {"value": max(1, min(100, int(pct)))})
+        self._hub.send(self.ip, "brightness", {"value": max(1, min(100, int(pct)))})
 
     def color(self, rgb: tuple[int, int, int]) -> None:
         r, g, b = (max(0, min(255, int(v))) for v in rgb)
-        self._send("colorwc", {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0})
+        self._hub.send(self.ip, "colorwc", {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0})
 
     def kelvin(self, k: int) -> None:
-        self._send("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": max(2000, min(9000, int(k)))})
+        self._hub.send(self.ip, "colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": max(2000, min(9000, int(k)))})
 
 
 class CloudBulb:
@@ -211,7 +240,29 @@ class CloudBulb:
 
     def __init__(self, key: str, device: str, sku: str) -> None:
         self.key, self.device, self.sku = key, device, sku
+        self.ip = ""
         self._http = httpx.Client(timeout=5, headers={"Govee-API-Key": key, "Content-Type": "application/json"})
+
+    @property
+    def id(self) -> str:
+        return self.device or self.sku
+
+    @classmethod
+    def discover_all(cls, key: str) -> list[CloudBulb]:
+        try:
+            http = httpx.Client(timeout=5, headers={"Govee-API-Key": key, "Content-Type": "application/json"})
+            devices = http.get(f"{CLOUD}/user/devices").raise_for_status().json().get("data", [])
+            bulbs: list[CloudBulb] = []
+            for d in devices:
+                dev, sku = d.get("device", ""), d.get("sku", "")
+                if dev and sku:
+                    b = cls(key, dev, sku)
+                    if b.read() is not None:
+                        bulbs.append(b)
+            return bulbs
+        except Exception as e:
+            log.warning("Govee cloud unavailable: %s", e)
+            return []
 
     def _post(self, path: str, payload: dict) -> dict:
         r = self._http.post(f"{CLOUD}{path}", json={"requestId": str(uuid.uuid4()), "payload": payload})
@@ -266,17 +317,16 @@ class LightSync(threading.Thread):
         super().__init__(name="light", daemon=True)
         self.speaker, self.listener = speaker, listener
         self.cfg = self._load_cfg()
-        self.bulb: LanBulb | CloudBulb | None = None
-        self._lan: LanBulb | None = None
+        self.bulbs: list[LanBulb | CloudBulb] = []
+        self._lan: LanHub | None = None
         self._lock = threading.Lock()
         self.status = Status.BOOTING
         self.agent_running = False
         self._flash: tuple[tuple[int, int, int], float] | None = None
         self._active_since = 0.0
         self._idle_since = time.time()
-        self._snapshot: dict | None = None  # the user's own light state, restored when JARVIS goes idle
-        self._sent: tuple[int, int, int] | None = None
-        self._sent_at = 0.0
+        self._snapshots: dict[str, dict] = {}  # each bulb's own state, restored when JARVIS goes idle
+        self._sent: dict[str, tuple[tuple[int, int, int], float]] = {}
         self._env = 0.0
         self._next_retry = 0.0
         self._glow_on = False
@@ -285,12 +335,16 @@ class LightSync(threading.Thread):
         bus.on("wake", lambda _: self.flash(WAKE_RGB, 0.35))
         self._busy = 0  # agent jobs + desktop agent runs in progress (they overlap)
         for start, end in (("agent_start", "agent_end"), ("job_start", "job_end")):
-            # scheduled routines run quietly: they don't light the bulb up (at night especially)
+            # scheduled routines run quietly: they don't light the bulbs up (at night especially)
             bus.on(start, lambda p: None if (p or {}).get("quiet") else self._count(+1))
             bus.on(end, lambda p: None if (p or {}).get("quiet") else self._count(-1))
         bus.on("agent_result", lambda r: self.flash(DONE_RGB if r.get("status") == "done" else STATE_RGB[Status.ERROR], 1.2))
         bus.on("setting:light_enabled", self._on_enabled)
         bus.on("setting:light_screen_sync", lambda on: None if on else self._restore())
+
+    @property
+    def bulb(self) -> LanBulb | CloudBulb | None:
+        return self.bulbs[0] if self.bulbs else None
 
     def _count(self, d: int) -> None:
         self._busy = max(0, self._busy + d)
@@ -301,45 +355,79 @@ class LightSync(threading.Thread):
         cfg: dict = {}
         for path in (LEGACY, CONFIG):  # seed from the user's govee-screen-sync app, then our own file
             try:
-                cfg.update({k: v for k, v in json.loads(path.read_text()).items() if k in ("ip", "device", "sku", "api_key")})
+                raw = json.loads(path.read_text())
+                for k in ("ip", "device", "sku", "api_key", "bulbs"):
+                    if k in raw:
+                        cfg[k] = raw[k]
             except (OSError, ValueError, AttributeError):
                 pass
         if os.environ.get("GOVEE_API_KEY"):
             cfg["api_key"] = os.environ["GOVEE_API_KEY"]
+        entries: list[dict] = []
+        seen: set[str] = set()
+        for item in cfg.get("bulbs") or []:
+            if isinstance(item, dict) and (item.get("ip") or item.get("device")):
+                key = item.get("device") or item.get("ip")
+                if key not in seen:
+                    seen.add(key)
+                    entries.append({"ip": item.get("ip", ""), "device": item.get("device", ""), "sku": item.get("sku", "")})
+        if cfg.get("ip") or cfg.get("device"):
+            key = cfg.get("device") or cfg.get("ip")
+            if key not in seen:
+                entries.insert(0, {"ip": cfg.get("ip", ""), "device": cfg.get("device", ""), "sku": cfg.get("sku", "")})
+        cfg["bulbs"] = entries
         return cfg
 
     def _save_cfg(self) -> None:
-        if isinstance(self.bulb, LanBulb):
-            self.cfg.update(ip=self.bulb.ip, device=self.bulb.device or self.cfg.get("device", ""))
+        lan_bulbs = [b for b in self.bulbs if isinstance(b, LanBulb)]
+        if lan_bulbs:
+            self.cfg["bulbs"] = [{"ip": b.ip, "device": b.device, "sku": b.sku} for b in lan_bulbs]
+            self.cfg["ip"] = lan_bulbs[0].ip
+            self.cfg["device"] = lan_bulbs[0].device or self.cfg.get("device", "")
         CONFIG.parent.mkdir(exist_ok=True)
         CONFIG.write_text(json.dumps(self.cfg, indent=2))
 
     # ------------------------------------------------------------ connection
-    def _connect(self) -> None:
+    def _connect(self, scan_lan: bool = True) -> None:
         self._next_retry = time.time() + 60
         try:
-            self._lan = self._lan or LanBulb()
-            if self._lan.connect(self.cfg.get("ip", ""), self.cfg.get("device", "")):
-                self.bulb = self._lan
+            self._lan = self._lan or LanHub()
+            found: dict[str, LanBulb] = {}
+            for entry in self.cfg.get("bulbs") or []:
+                b = LanBulb(self._lan, entry.get("ip", ""), entry.get("device", ""), entry.get("sku", ""))
+                if b.probe(0.8):
+                    found[b.id] = b
+            if scan_lan:
+                for d in self._lan.discover(3.0):
+                    b = LanBulb(self._lan, d["ip"], d.get("device", ""), d.get("sku", ""))
+                    if b.id not in found and b.probe(0.8):
+                        found[b.id] = b
+            if found:
+                self.bulbs = sorted(found.values(), key=lambda b: (b.ip, b.device))
                 self._save_cfg()
-                log.info("Govee bulb on LAN at %s", self._lan.ip)
-                bus.emit("light_state", {"backend": "LAN", "ip": self._lan.ip})
+                ips = [b.ip for b in self.bulbs]
+                log.info("Govee LAN connected (%d bulb%s): %s", len(self.bulbs), "" if len(self.bulbs) == 1 else "s", ", ".join(ips))
+                bus.emit("light_state", {"backend": "LAN", "count": len(self.bulbs), "ip": ips[0], "ips": ips})
                 return
         except OSError as e:
             log.warning("Govee LAN unavailable: %s", e)
         if self.cfg.get("api_key"):
-            cloud = CloudBulb(self.cfg["api_key"], self.cfg.get("device", ""), self.cfg.get("sku", "H6004"))
-            if cloud.connect(device=self.cfg.get("device", "")):
-                self.bulb = cloud
-                log.info("Govee bulb via cloud API (no sound sync)")
-                bus.emit("light_state", {"backend": "cloud"})
+            cloud_bulbs = CloudBulb.discover_all(self.cfg["api_key"])
+            if not cloud_bulbs and self.cfg.get("device"):
+                single = CloudBulb(self.cfg["api_key"], self.cfg["device"], self.cfg.get("sku", "H6004"))
+                if single.connect(device=self.cfg["device"]):
+                    cloud_bulbs = [single]
+            if cloud_bulbs:
+                self.bulbs = cloud_bulbs
+                log.info("Govee cloud connected (%d bulb%s, no sound sync)", len(self.bulbs), "" if len(self.bulbs) == 1 else "s")
+                bus.emit("light_state", {"backend": "cloud", "count": len(self.bulbs)})
                 return
-        self.bulb = None
-        log.warning("Govee bulb not reachable; using the on-screen glow")
-        bus.emit("light_state", {"backend": "screen"})
+        self.bulbs = []
+        log.warning("Govee bulbs not reachable; using the on-screen glow")
+        bus.emit("light_state", {"backend": "screen", "count": 0})
         if not self._warned:
             self._warned = True
-            bus.emit("toast", "Govee bulb not reachable - showing JARVIS's status as a screen-edge glow instead. "
+            bus.emit("toast", "Govee bulbs not reachable - showing JARVIS's status as a screen-edge glow instead. "
                               "I'll keep trying to reconnect.")
 
     def _on_enabled(self, on: bool) -> None:
@@ -352,128 +440,187 @@ class LightSync(threading.Thread):
         self._flash = (rgb, time.time() + seconds)
 
     def command(self, action: str, color: str = "", level: int | None = None, scene: str = "") -> str:
-        """Voice/tool control. Changes become the user's own state, kept after JARVIS goes idle."""
-        if not self.bulb:
-            self._connect()
-            if not self.bulb:
-                return ("The Govee bulb isn't answering on the network (LAN Control off, bulb unplugged, or a "
-                        "firewall). Nothing changed.")
-        b = self.bulb
-        snap = (self._snapshot if self._active_since else None) or self._read() or {"onOff": 1, "brightness": 100, "color": {"r": 255, "g": 255, "b": 255}, "colorTemInKelvin": 0}
+        """Voice/tool control. Changes become each bulb's own state, kept after JARVIS goes idle."""
         action = (action or "").lower()
+        if action == "open_controls":
+            script = LEGACY.with_name("app.py")
+            pythonw = Path.home() / "anaconda3" / "pythonw.exe"
+            if not script.is_file() or not pythonw.is_file():
+                return "The Govee Screen Sync app or its Python launcher could not be found."
+            try:
+                subprocess.Popen([str(pythonw), str(script)], cwd=script.parent)
+            except OSError as exc:
+                return f"Could not open Govee Screen Sync: {exc}"
+            return "Opened the Govee Screen Sync desktop controls."
+        if action in ("scan", "discover", "reconnect"):
+            with self._lock:
+                self._connect(scan_lan=True)
+            if not self.bulbs:
+                return "No Govee bulbs answered on the network (check LAN Control in the Govee app)."
+            return f"Connected to {len(self.bulbs)} Govee bulb{'s' if len(self.bulbs) != 1 else ''}: {', '.join(b.ip or b.device for b in self.bulbs)}."
+        if not self.bulbs:
+            self._connect(scan_lan=True)
+            if not self.bulbs:
+                return ("No Govee bulbs are answering on the network (LAN Control off, bulbs unplugged, or a "
+                        "firewall). Nothing changed.")
+        bulbs = list(self.bulbs)
+        realtime = all(b.realtime for b in bulbs)
         with self._lock:
             try:
                 if action == "status":
-                    s = self._read() if self._snapshot is None else self._snapshot
-                    if not s:
-                        return "Couldn't read the bulb."
-                    c = s.get("color", {})
-                    return (f"Bulb is {'on' if s.get('onOff') else 'off'}, brightness {s.get('brightness')}%, "
-                            + (f"{s.get('colorTemInKelvin')}K white." if s.get("colorTemInKelvin") else f"colour RGB {c.get('r')},{c.get('g')},{c.get('b')}."))
+                    parts = []
+                    for i, b in enumerate(bulbs, 1):
+                        s = (b.read() if not self._active_since else None) or self._snapshots.get(b.id) or b.read()
+                        if not s:
+                            parts.append(f"Bulb {i} ({b.ip or b.device}): unreachable")
+                            continue
+                        c = s.get("color", {})
+                        desc = f"{s.get('colorTemInKelvin')}K white" if s.get("colorTemInKelvin") else f"RGB {c.get('r')},{c.get('g')},{c.get('b')}"
+                        parts.append(f"Bulb {i} ({b.ip or b.device}): {'on' if s.get('onOff') else 'off'}, {s.get('brightness')}%, {desc}")
+                    return f"{len(bulbs)} bulb{'s' if len(bulbs) != 1 else ''} connected. " + "; ".join(parts)
+
+                snaps = {
+                    b.id: (self._snapshots.get(b.id) if self._active_since else None)
+                    or self._read_bulb(b)
+                    or {"onOff": 1, "brightness": 100, "color": {"r": 255, "g": 255, "b": 255}, "colorTemInKelvin": 0}
+                    for b in bulbs
+                }
                 if action in ("off", "on"):
-                    b.power(action == "on")
-                    snap["onOff"] = 1 if action == "on" else 0
-                    msg = f"Light {action}."
+                    for b in bulbs:
+                        b.power(action == "on")
+                        snaps[b.id]["onOff"] = 1 if action == "on" else 0
+                    msg = f"{'Lights' if len(bulbs) > 1 else 'Light'} {action}."
                 elif action == "brightness":
                     if level is None:
                         return "Give a brightness level 1-100."
-                    b.power(True)
-                    b.brightness(level)
-                    snap.update(onOff=1, brightness=max(1, min(100, int(level))))
-                    msg = f"Brightness {snap['brightness']}%."
+                    lvl = max(1, min(100, int(level)))
+                    for b in bulbs:
+                        b.power(True)
+                        b.brightness(lvl)
+                        snaps[b.id].update(onOff=1, brightness=lvl)
+                    msg = f"Brightness {lvl}%."
                 elif action == "color":
                     rgb, k = parse_color(color)
                     if not rgb and not k:
                         return f"I don't know the colour '{color}'. Use a name like red, warm white, or a hex code."
-                    b.power(True)
-                    if k:
-                        b.kelvin(k)
-                        snap.update(onOff=1, colorTemInKelvin=k)
-                    else:
-                        b.color(rgb)
-                        snap.update(onOff=1, colorTemInKelvin=0, color=dict(zip("rgb", rgb)))
-                    if level is not None:
-                        b.brightness(level)
-                        snap["brightness"] = max(1, min(100, int(level)))
-                    msg = f"Light set to {color}."
+                    for b in bulbs:
+                        b.power(True)
+                        if k:
+                            b.kelvin(k)
+                            snaps[b.id].update(onOff=1, colorTemInKelvin=k)
+                        else:
+                            b.color(rgb)  # type: ignore[arg-type]
+                            snaps[b.id].update(onOff=1, colorTemInKelvin=0, color=dict(zip("rgb", rgb)))  # type: ignore[arg-type]
+                        if level is not None:
+                            lvl = max(1, min(100, int(level)))
+                            b.brightness(lvl)
+                            snaps[b.id]["brightness"] = lvl
+                    msg = f"{'Lights' if len(bulbs) > 1 else 'Light'} set to {color}."
                 elif action == "scene":
-                    sc = SCENES.get((scene or color).lower().strip())
-                    if (scene or color).lower().strip() in ("screen", "screen sync", "ambient", "sync"):
+                    sc_name = (scene or color).lower().strip()
+                    if sc_name in ("screen", "screen sync", "screen match", "match screen", "match", "movie sync", "ambient", "sync"):
+                        for b in bulbs:
+                            b.power(True)
                         settings.set("light_screen_sync", True)
-                        return "Ambient screen sync on: the bulb follows your screen colours while I'm idle."
+                        return "Ambient screen sync on: the bulbs follow your screen's 4 corners in real time while I'm idle."
+                    sc = SCENES.get(sc_name)
                     if not sc:
                         return f"Unknown scene. Options: {', '.join(SCENES)}, screen sync."
-                    b.power(True)
-                    if "kelvin" in sc:
-                        b.kelvin(sc["kelvin"])
-                        snap.update(colorTemInKelvin=sc["kelvin"])
-                    else:
-                        b.color(sc["rgb"])
-                        snap.update(colorTemInKelvin=0, color=dict(zip("rgb", sc["rgb"])))
-                    b.brightness(sc["brightness"])
-                    snap.update(onOff=1, brightness=sc["brightness"])
+                    for b in bulbs:
+                        b.power(True)
+                        if "kelvin" in sc:
+                            b.kelvin(sc["kelvin"])
+                            snaps[b.id].update(colorTemInKelvin=sc["kelvin"])
+                        else:
+                            b.color(sc["rgb"])
+                            snaps[b.id].update(colorTemInKelvin=0, color=dict(zip("rgb", sc["rgb"])))
+                        b.brightness(sc["brightness"])
+                        snaps[b.id].update(onOff=1, brightness=sc["brightness"])
                     msg = f"{scene or color} scene on."
                 else:
                     return "Unknown light action."
             except OSError as e:
-                return f"Couldn't reach the bulb: {e}"
+                return f"Couldn't reach a bulb: {e}"
             if action != "scene" and settings.light_screen_sync:
                 settings.set("light_screen_sync", False)
-            self._snapshot = snap
-            self._sent = None
+            self._snapshots.update(snaps)
+            self._sent.clear()
             self._hold_until = time.time() + 3  # let the user see the change before status colours resume
-        return msg + ("" if b.realtime else " (via Govee cloud)")
+        return msg + ("" if realtime else " (via Govee cloud)")
 
     # ------------------------------------------------------------ loop
     _hold_until = 0.0
 
     def run(self) -> None:
-        self._connect()
+        self._connect(scan_lan=True)
         while True:
             t0 = time.time()
             try:
                 self._tick(t0)
             except OSError as e:
                 log.warning("light send failed: %s", e)
-                self.bulb = None
+                self.bulbs = []
             except Exception:
                 log.exception("light tick failed")
             time.sleep(max(0.0, 1 / FPS - (time.time() - t0)))
 
-    def _read(self) -> dict | None:
+    def _read_bulb(self, b: LanBulb | CloudBulb) -> dict | None:
         try:
-            return self.bulb.read() if self.bulb else None
+            return b.read()
         except Exception:
             return None
 
-    def _desired(self, now: float) -> tuple[tuple[int, int, int], float] | None:
-        """(colour, intensity 0-1) JARVIS wants to show right now, or None for idle."""
+    def _desired(self, now: float) -> tuple[str, tuple[int, int, int], float] | None:
+        """(mode, base_colour, intensity 0-1) JARVIS wants to show right now, or None for idle."""
         if self._flash and now < self._flash[1]:
-            return self._flash[0], 1.0
+            return "flash", self._flash[0], 1.0
         st = self.status
         if st == Status.SPEAKING:
             rms = getattr(self.speaker, "playback_rms", 0.0)
             self._env = max(rms, self._env * 0.55)
-            return STATE_RGB[st], 0.3 + 0.7 * min(1.0, self._env / 0.12)
+            return "speaking", STATE_RGB[st], 0.3 + 0.7 * min(1.0, self._env / 0.12)
         if st == Status.LISTENING:
             lvl = getattr(self.listener, "level", 0.0)
             self._env = max(lvl, self._env * 0.6)
-            return STATE_RGB[st], 0.4 + 0.6 * min(1.0, self._env / 0.05)
+            return "listening", STATE_RGB[st], 0.4 + 0.6 * min(1.0, self._env / 0.05)
         if st in (Status.THINKING, Status.TRANSCRIBING):
-            return STATE_RGB[st], 0.55 + 0.45 * (0.5 + 0.5 * math.sin(now * 2 * math.pi * 1.1))
+            return "thinking", STATE_RGB[st], 0.55 + 0.45 * (0.5 + 0.5 * math.sin(now * 2 * math.pi * 1.1))
         if st == Status.ACTING:
-            return STATE_RGB[st], 0.6 + 0.4 * (0.5 + 0.5 * math.sin(now * 2 * math.pi * 1.8))
+            return "acting", STATE_RGB[st], 0.6 + 0.4 * (0.5 + 0.5 * math.sin(now * 2 * math.pi * 1.8))
         if st == Status.ERROR:
-            return STATE_RGB[st], 1.0
+            return "error", STATE_RGB[st], 1.0
         if self.agent_running:
-            return AGENT_RGB, 0.35 + 0.4 * (0.5 + 0.5 * math.sin(now * 2 * math.pi * 0.35))
+            return "agent", AGENT_RGB, 0.35 + 0.4 * (0.5 + 0.5 * math.sin(now * 2 * math.pi * 0.35))
         return None
+
+    def _bulb_rgb(self, mode: str, base_rgb: tuple[int, int, int], intensity: float, index: int, count: int, now: float) -> tuple[int, int, int]:
+        """Compute per-bulb RGB so multiple bulbs produce a chasing/color-shifting light show."""
+        if mode == "thinking":
+            # Chasing comet wave across bulbs + smooth palette cycle
+            phase = now * 2 * math.pi * 0.85 - index * (2 * math.pi / max(count, 1))
+            wave = 0.25 + 0.75 * (0.5 + 0.5 * math.sin(phase)) ** 1.6
+            hue_pos = now * 0.65 + index * (0.6 / max(count, 1))
+            rgb = _palette_color(THINKING_PALETTE, hue_pos)
+            return tuple(int(c * wave) for c in rgb)  # type: ignore[return-value]
+        if mode == "acting" and count > 1:
+            phase = now * 2 * math.pi * 1.5 - index * (2 * math.pi / count)
+            wave = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(phase))
+            return tuple(int(c * wave) for c in base_rgb)  # type: ignore[return-value]
+        if mode == "speaking" and count > 1:
+            ripple = 0.82 + 0.18 * math.sin(now * 2 * math.pi * 2.0 - index * (math.pi / max(count, 1)))
+            lvl = min(1.0, intensity * ripple)
+            return tuple(int(c * lvl) for c in base_rgb)  # type: ignore[return-value]
+        if mode == "agent" and count > 1:
+            phase = now * 2 * math.pi * 0.4 - index * (2 * math.pi / count)
+            wave = 0.25 + 0.55 * (0.5 + 0.5 * math.sin(phase))
+            return tuple(int(c * wave) for c in base_rgb)  # type: ignore[return-value]
+        return tuple(int(c * intensity) for c in base_rgb)  # type: ignore[return-value]
 
     def _tick(self, now: float) -> None:
         if not settings.light_enabled:
             return
-        if not self.bulb and now >= self._next_retry:
-            self._connect()
+        if not self.bulbs and now >= self._next_retry:
+            self._connect(scan_lan=True)
         if now < self._hold_until:
             return
         target = self._desired(now)
@@ -486,84 +633,124 @@ class LightSync(threading.Thread):
                 self._show_glow(None)
             return
         self._idle_since = now
-        rgb = tuple(int(c * target[1]) for c in target[0])
+        mode, base_rgb, intensity = target
         if not self._active_since:
             self._activate()
-        if not self.bulb:
+        if not self.bulbs:
+            rgb = self._bulb_rgb(mode, base_rgb, intensity, 0, 1, now)
             self._show_glow(rgb)
-        elif self.bulb.realtime:
-            self._send_color(rgb, now)
-        elif target[0] != self._sent and now - self._sent_at > 1.0:
-            self._send_color(target[0], now)  # cloud: state colour only, no voice animation
+            return
+        count = len(self.bulbs)
+        for i, b in enumerate(self.bulbs):
+            if b.realtime:
+                rgb = self._bulb_rgb(mode, base_rgb, intensity, i, count, now)
+                self._send_color(b, rgb, now)
+            else:
+                prev = self._sent.get(b.id)
+                if not prev or (base_rgb != prev[0] and now - prev[1] > 1.0):
+                    self._send_color(b, base_rgb, now)  # cloud: state colour only, no animation
 
     def _activate(self) -> None:
         self._active_since = time.time()
-        if not self.bulb:
+        if not self.bulbs:
             return
         with self._lock:
-            self._snapshot = self._read() or self._snapshot  # fresh, in case they changed it in the Govee app
-            snap = self._snapshot or {}
-            if not snap.get("onOff", 1):
-                self.bulb.power(True)
-            if snap.get("brightness", 100) < 70:
-                self.bulb.brightness(100)
-        self._sent = None
+            for b in self.bulbs:
+                snap = self._read_bulb(b) or self._snapshots.get(b.id)
+                if snap is not None:
+                    self._snapshots[b.id] = snap
+                snap = snap or {}
+                if not snap.get("onOff", 1):
+                    b.power(True)
+                if snap.get("brightness", 100) < 70:
+                    b.brightness(100)
+        self._sent.clear()
 
-    def _send_color(self, rgb: tuple[int, int, int], now: float) -> None:
-        if self._sent and max(abs(a - b) for a, b in zip(rgb, self._sent)) < 4 and now - self._sent_at < 1.5:
+    def _send_color(self, b: LanBulb | CloudBulb, rgb: tuple[int, int, int], now: float) -> None:
+        prev = self._sent.get(b.id)
+        if prev and max(abs(a - c) for a, c in zip(rgb, prev[0])) < 4 and now - prev[1] < 1.5:
             return
         with self._lock:
-            self.bulb.color(rgb)
-        self._sent, self._sent_at = rgb, now
+            b.color(rgb)
+        self._sent[b.id] = (rgb, now)
 
     def _restore(self) -> None:
-        """Put the bulb back the way the user had it."""
+        """Put every bulb back the way the user had it."""
         self._active_since = 0.0
         self._show_glow(None)
-        snap, self._sent = self._snapshot, None
-        if not self.bulb or not snap or settings.light_screen_sync:
+        self._sent.clear()
+        if not self.bulbs or settings.light_screen_sync:
             return
         with self._lock:
-            try:
-                if snap.get("colorTemInKelvin"):
-                    self.bulb.kelvin(snap["colorTemInKelvin"])
-                else:
-                    c = snap.get("color") or {}
-                    self.bulb.color((c.get("r", 255), c.get("g", 255), c.get("b", 255)))
-                self.bulb.brightness(snap.get("brightness", 100))
-                if not snap.get("onOff", 1):
-                    time.sleep(0.15)
-                    self.bulb.power(False)
-            except OSError as e:
-                log.warning("light restore failed: %s", e)
+            for b in self.bulbs:
+                snap = self._snapshots.get(b.id)
+                if not snap:
+                    continue
+                try:
+                    if snap.get("colorTemInKelvin"):
+                        b.kelvin(snap["colorTemInKelvin"])
+                    else:
+                        c = snap.get("color") or {}
+                        b.color((c.get("r", 255), c.get("g", 255), c.get("b", 255)))
+                    b.brightness(snap.get("brightness", 100))
+                    if not snap.get("onOff", 1):
+                        time.sleep(0.15)
+                        b.power(False)
+                except OSError as e:
+                    log.warning("light restore failed for %s: %s", b.ip or b.device, e)
 
     # ------------------------------------------------------------ idle ambience
     _mss = None
 
+    @staticmethod
+    def _region_rgb(img) -> tuple[int, int, int]:
+        px = [p for p in img.getdata() if max(p) > 18]
+        if len(px) < 12:
+            return (0, 0, 0)
+        wts = [0.25 + (max(p) - min(p)) / 255 for p in px]
+        tot = sum(wts)
+        rgb = [round(sum(p[i] * w_ for p, w_ in zip(px, wts)) / tot) for i in range(3)]
+        peak = max(rgb)
+        if 18 < peak < 96:
+            scale = 96 / peak
+            rgb = [min(255, round(v * scale)) for v in rgb]
+        return tuple(rgb)  # type: ignore[return-value]
+
     def _idle_ambient(self, now: float) -> None:
-        if not (settings.light_screen_sync and self.bulb and self.bulb.realtime):
+        realtime_bulbs = [b for b in self.bulbs if b.realtime]
+        if not (settings.light_screen_sync and realtime_bulbs):
             return
-        if self._snapshot is None:
-            self._snapshot = self._read()
+        for b in realtime_bulbs:
+            if b.id not in self._snapshots:
+                snap = self._read_bulb(b)
+                if snap is not None:
+                    self._snapshots[b.id] = snap
         import mss
         from PIL import Image
 
         if self._mss is None:
             self._mss = mss.mss()
         mon = self._mss.monitors[1]
-        w, h = mon["width"] // 3, mon["height"] // 3
-        shot = self._mss.grab({"left": mon["left"] + w, "top": mon["top"] + h, "width": w, "height": h})
+        mw, mh = mon["width"] // 3, mon["height"] // 3
+        shot = self._mss.grab({"left": mon["left"] + mw, "top": mon["top"] + mh, "width": mw, "height": mh})
         img = Image.frombytes("RGB", shot.size, shot.rgb).resize((48, 27), Image.Resampling.BOX)
-        px = [p for p in img.getdata() if max(p) > 18]
-        if len(px) < 26:
-            rgb = (0, 0, 0)
+        w, h = img.size
+        if len(realtime_bulbs) == 1:
+            rgbs = [self._region_rgb(img)]
         else:
-            wts = [0.25 + (max(p) - min(p)) / 255 for p in px]
-            tot = sum(wts)
-            rgb = tuple(round(sum(p[i] * w_ for p, w_ in zip(px, wts)) / tot) for i in range(3))
-        if self._sent:
-            rgb = tuple(round(0.85 * n + 0.15 * o) for n, o in zip(rgb, self._sent))
-        self._send_color(rgb, now)  # type: ignore[arg-type]
+            hw, hh = max(1, w // 2), max(1, h // 2)
+            corners = (
+                (0, 0, hw, hh),    # middle top-left
+                (hw, 0, w, hh),    # middle top-right
+                (0, hh, hw, h),    # middle bottom-left
+                (hw, hh, w, h),    # middle bottom-right
+            )
+            rgbs = [self._region_rgb(img.crop(box)) for box in corners]
+        for i, b in enumerate(realtime_bulbs):
+            rgb = rgbs[i % len(rgbs)]
+            prev = self._sent.get(b.id)
+            out_rgb = tuple(round(0.85 * n + 0.15 * o) for n, o in zip(rgb, prev[0])) if prev else rgb
+            self._send_color(b, out_rgb, now)  # type: ignore[arg-type]
 
     # ------------------------------------------------------------ on-screen fallback
     def _show_glow(self, rgb: tuple[int, int, int] | None) -> None:

@@ -2,7 +2,7 @@
 
 Tier 1  ``facts``    - durable profile/preference/project facts, deduplicated and
                        superseded (never silently overwritten) as the user changes.
-Tier 2  ``episodes`` - short summaries of past conversations, fixes, builds, corrections.
+Tier 2  ``episodes`` - one-sentence understandings. Raw chat transcripts are compacted, never recalled.
 
 Vectors come from Ollama's ``nomic-embed-text`` and are stored as float32 blobs;
 search is a NumPy dot product over an in-RAM matrix, which is instant at personal
@@ -85,7 +85,7 @@ Rules:
 - Skip small talk, questions, one-off requests, anything about the assistant, and anything already in KNOWN FACTS.
 - If the user contradicts or updates a known fact, output the new fact and set replaces_id to that fact's id.
 - confidence: 0.9 if stated explicitly, 0.6 if only implied.
-- episode: one sentence about anything notable that happened (bug solved, decision made, build step), else null.
+- episode: one sentence of what was learned or decided, with no quotes and no dialogue, else null.
 - Return {"facts": [], "episode": null} when nothing is worth saving (this is the usual case).
 
 KNOWN FACTS (id: fact):
@@ -99,6 +99,45 @@ TRANSIENT = re.compile(
     r"right now|is editing|is viewing|is looking at)\b",
     re.I,
 )
+CHAT_LOG = re.compile(r"^\s*user\s*:|^\s*assistant\s*:|\|\s*JARVIS\s*:", re.I)
+
+COMPACT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "facts": {"type": "array", "maxItems": 6, "items": {"type": "string"}},
+        "understanding": {"type": "string"},
+    },
+    "required": ["facts", "understanding"],
+}
+
+COMPACT_PROMPT = """These lines are leftovers from old chats. Do not quote them and do not retell the conversation.
+facts: up to 6 durable third-person statements that will still matter in a few weeks. Each starts with "User". Skip one-off tasks, tool output, and anything already listed.
+understanding: one or two sentences of what the user is working toward and what was decided. No dialogue.
+
+ALREADY KNOWN:
+{known}
+
+OLD CHATS:
+{chats}"""
+
+
+def chat_log(text: str) -> bool:
+    return bool(CHAT_LOG.search(text or ""))
+
+
+def complete_note(text: str, limit: int = 320) -> str:
+    """Trim to a finished sentence so a memory is not cut off mid-thought."""
+    text = " ".join((text or "").split()).strip()
+    if len(text) > limit:
+        text = text[:limit].rstrip()
+    if text.endswith((".", "!", "?")):
+        return text
+    stop = max(text.rfind(". "), text.rfind("! "), text.rfind("? "))
+    if stop >= 40:
+        return text[: stop + 1].strip()
+    return text.rstrip(" ,;:") + "…"
+
+
 PERSONAL_HINT = re.compile(
     r"\b(i|i'm|im|i am|my|mine|we|our|prefer|switch(ed)?|use|using|working on|building|don't|do not|always|never|"
     r"remember|call me|actually|instead)\b",
@@ -221,15 +260,16 @@ class MemoryEngine:
         bus.emit("memory_learned", {"fact": fact, "category": category, "action": action, "replaced": replaced})
         return {"action": action, "id": new_id, "replaced": replaced}
 
-    async def add_episode(self, text: str, kind: str = "conversation") -> None:
-        text = text.strip()
-        if len(text) < 12:
+    async def add_episode(self, text: str, kind: str = "understanding") -> None:
+        text = " ".join(text.split()).strip()
+        text = complete_note(text)
+        if len(text) < 12 or chat_log(text):
             return
         vec = await self._embed(text, query=False)
         with self.lock:
             self.db.execute(
                 "INSERT INTO episodes(kind, text, created_at, embedding) VALUES (?,?,?,?)",
-                (kind, text[:600], time.time(), vec.tobytes()),
+                (kind, text, time.time(), vec.tobytes()),
             )
             self.db.commit()
             self._reload_index()
@@ -257,7 +297,7 @@ class MemoryEngine:
                     score = sim + 0.05 * conf
                 else:
                     row = self.db.execute("SELECT text, kind, created_at FROM episodes WHERE id=?", (rid,)).fetchone()
-                    if not row or now - row[2] < 600:  # very recent turns are already in chat history
+                    if not row or now - row[2] < 600 or chat_log(row[0]):
                         continue
                     text, cat, t = row
                     score = sim
@@ -291,6 +331,14 @@ class MemoryEngine:
     async def run_learner(self, idle: asyncio.Event) -> None:
         """Consume finished turns; only works while the assistant is idle so it never adds latency."""
         self._queue = asyncio.Queue(maxsize=50)
+        await idle.wait()
+        try:
+            removed = await self.compact_chats()
+            await self.merge_understandings()
+            if removed:
+                log.info("compacted %s chat memories into an understanding", removed)
+        except Exception as e:
+            log.warning("memory compact failed: %s", e)
         while True:
             item = await self._queue.get()
             for _attempt in range(5):
@@ -315,8 +363,6 @@ class MemoryEngine:
         if words < 3 and not PERSONAL_HINT.search(user):
             return
         if not MEMORY.extractor_enabled or (words < 6 and not PERSONAL_HINT.search(user)):
-            if words >= 6:
-                await self.add_episode(f"User: {user[:250]} | JARVIS: {assistant[:200]}")
             return
         related = await self.retrieve(user, k=6, min_sim=0.35)
         rel_facts = [h for h in related if h.kind == "fact"]
@@ -352,7 +398,94 @@ class MemoryEngine:
                 replaces_id=rid if rid in valid_ids else None,
             )
         episode = data.get("episode")
-        if episode:
-            await self.add_episode(episode, "summary")
-        elif words >= 6:
-            await self.add_episode(f"User: {user[:250]} | JARVIS: {assistant[:200]}")
+        if isinstance(episode, str):
+            await self.add_episode(episode, "understanding")
+
+    async def compact_chats(self) -> int:
+        """Turn stored chat transcripts into a few facts and one understanding, then delete the transcripts."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, text FROM episodes WHERE text LIKE 'User:%' OR text LIKE '%| JARVIS:%' ORDER BY id"
+            ).fetchall()
+        if not rows:
+            return 0
+        known = "\n".join(fact for _id, _cat, fact in self.known_facts(20)) or "(none)"
+        removed = 0
+        for batch in _compact_batches(rows):
+            chats = "\n".join(f"- {text}" for _id, text in batch)
+            prompt = COMPACT_PROMPT.replace("{known}", known).replace("{chats}", chats)
+            msg = await self.client.chat(
+                [{"role": "user", "content": prompt}],
+                options={"temperature": 0.1, "num_predict": 420, "repeat_penalty": 1.05, "frequency_penalty": 0.0},
+                fmt=COMPACT_SCHEMA,
+            )
+            try:
+                data = json.loads(msg.get("content") or "{}")
+            except json.JSONDecodeError:
+                log.debug("compact returned non-JSON")
+                continue
+            kept = False
+            for fact in (data.get("facts") or [])[:6]:
+                text = str(fact or "").strip()
+                if len(text) < 8 or not text.lower().startswith("user") or chat_log(text):
+                    continue
+                await self.add_fact(text, "other", 0.75, source="compact")
+                known += "\n" + text
+                kept = True
+            understanding = data.get("understanding")
+            if isinstance(understanding, str) and len(understanding.strip()) >= 12 and not chat_log(understanding):
+                await self.add_episode(understanding, "understanding")
+                kept = True
+            if not kept:
+                log.warning("compact batch produced nothing; leaving %s chats", len(batch))
+                continue
+            ids = [row_id for row_id, _text in batch]
+            with self.lock:
+                self.db.executemany("DELETE FROM episodes WHERE id=?", [(row_id,) for row_id in ids])
+                self.db.commit()
+                self._reload_index()
+            removed += len(ids)
+        await self.merge_understandings()
+        return removed
+
+    async def merge_understandings(self) -> None:
+        """Collapse several overlapping understandings into one short note."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, text FROM episodes WHERE kind='understanding' ORDER BY id"
+            ).fetchall()
+        if len(rows) < 2:
+            return
+        prompt = (
+            "Merge these notes into one understanding of at most two sentences. "
+            "State what the user is doing and what was decided. Do not quote or list the notes.\n\n"
+            + "\n".join(f"- {text}" for _row_id, text in rows)
+        )
+        msg = await self.client.chat(
+            [{"role": "user", "content": prompt}],
+            options={"temperature": 0.1, "num_predict": 180, "repeat_penalty": 1.05, "frequency_penalty": 0.0},
+        )
+        text = " ".join((msg.get("content") or "").split())
+        if len(text) < 12 or chat_log(text):
+            return
+        await self.add_episode(text, "understanding")
+        with self.lock:
+            self.db.executemany("DELETE FROM episodes WHERE id=?", [(row_id,) for row_id, _text in rows])
+            self.db.commit()
+            self._reload_index()
+
+
+def _compact_batches(rows, budget: int = 4200):
+    batches: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    size = 0
+    for row_id, text in rows:
+        piece = " ".join(str(text).split())[:160]
+        if current and size + len(piece) > budget:
+            batches.append(current)
+            current, size = [], 0
+        current.append((row_id, piece))
+        size += len(piece) + 3
+    if current:
+        batches.append(current)
+    return batches

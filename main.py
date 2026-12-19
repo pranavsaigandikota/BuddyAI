@@ -28,14 +28,16 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from config import VOICE
+from config import AUDIO, VOICE
 from core import Status, bus, settings, setup_logging
 
 log = logging.getLogger("jarvis.hud")
 
+WAKE_LABEL = AUDIO.wake_word.strip().title() or "Hey Jarvis"
+
 STATUS_STYLE = {
     Status.BOOTING: ("#6b7a99", "Starting up"),
-    Status.IDLE: ("#2bb5a0", "Say \u201cHey Jarvis\u201d"),
+    Status.IDLE: ("#2bb5a0", f"Say \u201c{WAKE_LABEL}\u201d"),
     Status.LISTENING: ("#36e07a", "Listening"),
     Status.TRANSCRIBING: ("#e6c84a", "Transcribing"),
     Status.THINKING: ("#8f7cff", "Thinking"),
@@ -46,8 +48,8 @@ STATUS_STYLE = {
 PULSING = {Status.LISTENING, Status.THINKING, Status.SPEAKING, Status.ACTING, Status.BOOTING, Status.TRANSCRIBING}
 
 STARTUP_TEXT = (
-    "Say \u201cHey Jarvis\u201d (chime), then talk. Right after I answer you can reply without the wake word. "
-    "I don't listen while I'm talking \u2013 interrupt with \u201cHey Jarvis\u201d or Stop. Or type below. "
+    f"Say \u201c{WAKE_LABEL}\u201d (chime), then talk. Right after I answer you can reply without the wake word. "
+    f"I don't listen while I'm talking \u2013 interrupt with \u201c{WAKE_LABEL}\u201d or Stop. Or type below. "
     "I live in the tray: Ctrl+Alt+J hides/shows this panel, Ctrl+Alt+M mutes the mic. "
     "Mention \u201cthis error\u201d, \u201cmy screen\u201d or \u201cwhat am I holding\u201d and I'll look."
 )
@@ -533,6 +535,13 @@ class Hud(QWidget):
 
         self.jobs_panel = JobsPanel(lambda job_id: self.jarvis and self.jarvis.stop_job(job_id))
         outer.addWidget(self.jobs_panel)
+        self.video_jobs = QVBoxLayout()
+        self.video_jobs.setContentsMargins(4, 0, 4, 0)
+        outer.addLayout(self.video_jobs)
+        self._video_rows = None
+        self._video_timer = QTimer(self)
+        self._video_timer.timeout.connect(self._refresh_video_jobs)
+        self._video_timer.start(1500)
 
         # ---- control bar (always visible)
         bar = QHBoxLayout()
@@ -546,7 +555,9 @@ class Hud(QWidget):
         self.btn_wake.setFixedSize(52, 34)
         self.btn_wake.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_wake.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_wake.setToolTip("Wake word mode: 'Hey Jarvis' required. Click for open mic (always listening).")
+        self.btn_wake.setToolTip(
+            f"Wake word mode: '{WAKE_LABEL}' required. Click for open mic (always listening)."
+        )
         self.btn_talk = QPushButton("Talk")
         self.btn_talk.setFixedSize(46, 34)
         self.btn_talk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -683,11 +694,12 @@ class Hud(QWidget):
         routines_menu.aboutToShow.connect(lambda: self._fill_routines_menu(routines_menu))
         self.teach_action = menu.addAction("Teach JARVIS a skill (show it once)\u2026", self._toggle_teach)
         menu.addAction("Open JARVIS workspace folder", self._open_workspace)
+        menu.addAction("Phone chat URL", self._show_phone_chat_url)
         menu.addSeparator()
         self.tray_toggles: dict[str, QAction] = {}
         for key, label in (
             ("mic_enabled", "Microphone\tCtrl+Alt+M"), ("camera_enabled", "Camera"), ("screen_enabled", "Screen awareness"),
-            ("tts_enabled", "Spoken replies"), ("wake_word_required", "Require \u201cHey Jarvis\u201d"), ("sfx_enabled", "Sound effects"),
+            ("tts_enabled", "Spoken replies"), ("wake_word_required", f"Require \u201c{WAKE_LABEL}\u201d"), ("sfx_enabled", "Sound effects"),
             ("agents_watch", "Watch agents work (tiled windows, own cursors)"),
             ("agent_browser_visible", "Show agent browser (to sign in to Gmail etc.)"),
             ("light_enabled", "Govee light shows JARVIS status"), ("light_screen_sync", "Govee light follows screen when idle"),
@@ -750,6 +762,23 @@ class Hud(QWidget):
         path = os.path.join(os.path.expanduser("~"), "Documents", "JARVIS", "workspace")
         os.makedirs(path, exist_ok=True)
         os.startfile(path)
+
+    def _show_phone_chat_url(self) -> None:
+        """Copy phone-chat URL + token hint to clipboard and show a tray balloon."""
+        try:
+            from phone_chat import AUTH_PATH, phone_chat_token, phone_chat_url
+            url = phone_chat_url()
+            if not url:
+                self.tray.showMessage("JARVIS", "Phone chat is not running yet (still booting, or disabled).",
+                                      QSystemTrayIcon.MessageIcon.Warning, 5000)
+                return
+            token = phone_chat_token()
+            tip = f"{url}\nToken: {token}\n(also in {AUTH_PATH})"
+            QApplication.clipboard().setText(f"{url}\n{token}")
+            self.tray.showMessage("Phone chat URL (copied)", tip, QSystemTrayIcon.MessageIcon.Information, 8000)
+            bus.emit("toast", f"Phone chat: {url}")
+        except Exception as e:
+            self.tray.showMessage("JARVIS", f"Phone chat: {e}", QSystemTrayIcon.MessageIcon.Warning, 5000)
 
     def _refresh_tray(self) -> None:
         color, label = STATUS_STYLE.get(self.status, STATUS_STYLE[Status.IDLE])
@@ -824,7 +853,7 @@ class Hud(QWidget):
             if not self.isVisible():
                 self.tray.showMessage(
                     "JARVIS is online",
-                    "Running in the background. Say \u201cHey Jarvis\u201d.\nCtrl+Alt+J panel \u00b7 Ctrl+Alt+M mute \u00b7 Ctrl+Alt+Space talk",
+                    f"Running in the background. Say \u201c{WAKE_LABEL}\u201d.\nCtrl+Alt+J panel \u00b7 Ctrl+Alt+M mute \u00b7 Ctrl+Alt+Space talk",
                     self._orb_icon(STATUS_STYLE[Status.IDLE][0]), 6000,
                 )
         elif name == "toast" and not self.isVisible():
@@ -909,6 +938,34 @@ class Hud(QWidget):
         self.hint.setText(text)
         self.hint.show()
         self._hint_timer.start(ms)
+
+    def _refresh_video_jobs(self) -> None:
+        from local_video import ACTIVE_VIDEO_STATES, job_path, request_stop, video_job_rows
+
+        rows = video_job_rows()
+        if rows == self._video_rows:
+            return
+        self._video_rows = rows
+        while self.video_jobs.count():
+            self.video_jobs.takeAt(0).widget().deleteLater()
+        for item in rows:
+            widget = QWidget()
+            row = QHBoxLayout(widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            stage = "Stopping…" if item["stopping"] and item["state"] in ACTIVE_VIDEO_STATES else item["state"].replace("_", " ").capitalize()
+            if item.get("shot") and item.get("shots"):
+                stage += f" · shot {item['shot']} of {item['shots']}"
+            label = QLabel(f"Video {item['job_id'][:8]} · {stage}")
+            label.setWordWrap(True)
+            label.setToolTip(item.get("error", item.get("output", item["job_id"])))
+            row.addWidget(label, 1)
+            if item["state"] in ACTIVE_VIDEO_STATES:
+                stop = QPushButton("Stop video")
+                stop.setEnabled(not item["stopping"])
+                stop.clicked.connect(lambda _, jid=item["job_id"]: request_stop(job_path(jid)))
+                row.addWidget(stop)
+            self.video_jobs.addWidget(widget)
+        QTimer.singleShot(0, self._reanchor)
 
     def _rotate_ticker(self) -> None:
         if not self._ticker_items:

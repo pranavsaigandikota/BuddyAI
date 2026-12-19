@@ -15,6 +15,8 @@ truststore>=0.10   # use the Windows certificate store (TLS-inspecting antivirus
 faster-whisper>=1.1.1
 silero-vad>=5.1.2
 openwakeword>=0.6.0
+resemblyzer>=0.1.4          # lock the mic onto one enrolled voice
+setuptools>=69,<71           # webrtcvad imports pkg_resources (removed in setuptools 82)
 onnxruntime>=1.20
 sounddevice>=0.5
 soundfile>=0.12
@@ -41,8 +43,16 @@ playwright>=1.50       # background agent browsers (drives the installed Brave, 
 pypdf>=5.0
 python-docx>=1.1
 
+# YouTube reference saves (FFmpeg must also be on PATH)
+yt-dlp>=2025.1.15
+
 # Memory: SQLite (stdlib) + numpy cosine search over Ollama nomic-embed-text vectors
 numpy>=1.26,<2.3
 
 # HUD
 PyQt6>=6.7
+
+# Phone ↔ JARVIS chat over Tailscale (bound to tailnet IP; see docs/PHONE_CHAT.md)
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9   # phone image/file uploads

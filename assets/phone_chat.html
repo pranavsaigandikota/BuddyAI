@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0b1220" />
+  <title>JARVIS</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --panel: #121a2b;
+      --ink: #e8edf5;
+      --muted: #8fa0b8;
+      --you: #1a3a4a;
+      --bot: #1b2436;
+      --accent: #4cc9ff;
+      --danger: #ff5c5c;
+      --ok: #2bb5a0;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink);
+      font-family: "Segoe UI", system-ui, sans-serif; }
+    body { display: flex; flex-direction: column; max-width: 720px; margin: 0 auto; }
+    header {
+      padding: 12px 14px; background: linear-gradient(180deg, #152038, var(--bg));
+      border-bottom: 1px solid rgba(255,255,255,.06); display: flex; align-items: center; gap: 10px;
+    }
+    header h1 { font-size: 1.05rem; margin: 0; letter-spacing: .12em; }
+    #status { font-size: .78rem; color: var(--muted); margin-left: auto; }
+    #status.on { color: var(--ok); }
+    #login {
+      flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 12px;
+      padding: 24px; background:
+        radial-gradient(ellipse at 30% 0%, rgba(76,201,255,.15), transparent 50%),
+        radial-gradient(ellipse at 80% 100%, rgba(43,181,160,.12), transparent 45%),
+        var(--bg);
+    }
+    #login p { color: var(--muted); margin: 0 0 8px; line-height: 1.4; font-size: .95rem; }
+    input, button, textarea {
+      font: inherit; border-radius: 10px; border: 1px solid rgba(255,255,255,.12);
+      background: rgba(255,255,255,.06); color: var(--ink); padding: 12px 14px;
+    }
+    button {
+      background: var(--accent); color: #041018; font-weight: 600; border: none; cursor: pointer;
+    }
+    button.ghost { background: transparent; color: var(--ink); border: 1px solid rgba(255,255,255,.15); }
+    #chat { display: none; flex: 1; flex-direction: column; min-height: 0; }
+    #msgs {
+      flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .bubble {
+      max-width: 88%; padding: 10px 12px; border-radius: 14px; line-height: 1.4; white-space: pre-wrap;
+      word-break: break-word; font-size: .95rem;
+    }
+    .bubble.you { align-self: flex-end; background: var(--you); border-bottom-right-radius: 4px; }
+    .bubble.bot { align-self: flex-start; background: var(--bot); border-bottom-left-radius: 4px; }
+    .bubble img { display: block; max-width: 100%; border-radius: 8px; margin-top: 6px; }
+    .bubble a { color: var(--accent); }
+    .bubble.meta { align-self: center; background: transparent; color: var(--muted); font-size: .8rem; }
+    #composer {
+      display: flex; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+      border-top: 1px solid rgba(255,255,255,.06); background: var(--panel); align-items: flex-end;
+    }
+    #composer textarea {
+      flex: 1; min-height: 44px; max-height: 120px; resize: none; padding: 10px 12px;
+    }
+    #err { color: var(--danger); font-size: .85rem; min-height: 1.2em; }
+    .row { display: flex; gap: 8px; }
+    .row button { flex: 1; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>JARVIS</h1>
+    <span id="status">offline</span>
+  </header>
+
+  <section id="login">
+    <p>Text JARVIS over your Tailscale network. Enter the shared token from the PC
+      (<code>data/phone_chat_auth.json</code> or tray → Phone chat URL).</p>
+    <input id="token" type="password" placeholder="Shared token" autocomplete="current-password" />
+    <div class="row">
+      <button id="connect">Connect</button>
+      <button class="ghost" id="paste">Paste token</button>
+    </div>
+    <div id="err"></div>
+  </section>
+
+  <section id="chat">
+    <div id="msgs"></div>
+    <div id="composer">
+      <button class="ghost" id="attach" title="Attach image" type="button">🖼</button>
+      <input id="file" type="file" accept="image/*" hidden />
+      <textarea id="text" rows="1" placeholder="Message JARVIS…"></textarea>
+      <button id="send" type="button">Send</button>
+    </div>
+  </section>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const TOKEN_KEY = "jarvis_phone_token";
+    let ws = null;
+    let token = localStorage.getItem(TOKEN_KEY) || "";
+    let streaming = null;
+    const pendingImages = [];
+
+    if (token) $("token").value = token;
+
+    function setStatus(text, on) {
+      const el = $("status");
+      el.textContent = text;
+      el.classList.toggle("on", !!on);
+    }
+
+    function authHeaders() {
+      return { "X-Jarvis-Token": token, "Authorization": "Bearer " + token };
+    }
+
+    function mediaUrl(id) {
+      return "/api/media/" + encodeURIComponent(id) + "?token=" + encodeURIComponent(token);
+    }
+
+    function addBubble(role, text, extra) {
+      const div = document.createElement("div");
+      div.className = "bubble " + role;
+      if (text) div.textContent = text;
+      if (extra && extra.media_id) {
+        const img = document.createElement("img");
+        img.src = mediaUrl(extra.media_id);
+        img.alt = extra.filename || "attachment";
+        div.appendChild(img);
+        if (extra.drive && extra.drive.path) {
+          const p = document.createElement("div");
+          p.style.fontSize = ".8rem";
+          p.style.color = "var(--muted)";
+          p.textContent = "Also on Drive: " + extra.drive.path;
+          div.appendChild(p);
+        }
+        if (extra.blocked) {
+          const p = document.createElement("div");
+          p.style.fontSize = ".8rem";
+          p.style.color = "var(--danger)";
+          p.textContent = extra.blocked;
+          div.appendChild(p);
+        }
+      }
+      $("msgs").appendChild(div);
+      $("msgs").scrollTop = $("msgs").scrollHeight;
+      return div;
+    }
+
+    function showChat() {
+      $("login").style.display = "none";
+      $("chat").style.display = "flex";
+    }
+
+    async function connect() {
+      token = $("token").value.trim();
+      $("err").textContent = "";
+      if (!token) { $("err").textContent = "Token required"; return; }
+      try {
+        const r = await fetch("/api/status?token=" + encodeURIComponent(token), { headers: authHeaders() });
+        if (!r.ok) throw new Error(r.status === 401 ? "Bad token" : "HTTP " + r.status);
+        const data = await r.json();
+        localStorage.setItem(TOKEN_KEY, token);
+        showChat();
+        $("msgs").innerHTML = "";
+        (data.history || []).forEach((m) => {
+          if (m.share) addBubble("bot", m.share.caption || m.share.filename || "File", m.share);
+          else addBubble(m.role === "user" ? "you" : "bot", m.text || "");
+        });
+        setStatus(data.ready ? "ready" : "starting…", data.ready);
+        openWs();
+      } catch (e) {
+        $("err").textContent = String(e.message || e);
+        setStatus("offline", false);
+      }
+    }
+
+    function openWs() {
+      if (ws) try { ws.close(); } catch (_) {}
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(proto + "//" + location.host + "/ws?token=" + encodeURIComponent(token));
+      ws.onopen = () => setStatus("connected", true);
+      ws.onclose = () => { setStatus("disconnected", false); setTimeout(openWs, 2500); };
+      ws.onerror = () => setStatus("error", false);
+      ws.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        const t = msg.type, p = msg.payload;
+        if (t === "hello") {
+          setStatus(p.ready ? "ready" : "starting…", p.ready);
+        } else if (t === "user_text") {
+          /* already shown when we send; ignore echo duplicates lightly */
+        } else if (t === "reply_reset") {
+          if (streaming) { streaming.textContent = ""; }
+        } else if (t === "reply_delta") {
+          if (!streaming) streaming = addBubble("bot", "");
+          streaming.textContent += (p || "");
+          $("msgs").scrollTop = $("msgs").scrollHeight;
+        } else if (t === "reply_done") {
+          if (streaming) {
+            streaming.textContent = p || streaming.textContent;
+            streaming = null;
+          } else if (p) addBubble("bot", p);
+        } else if (t === "phone_share") {
+          addBubble("bot", p.caption || p.filename || "Shared file", p);
+        } else if (t === "status" && p && p.status) {
+          setStatus(p.status + (p.detail ? " · " + p.detail : ""), p.status !== "error");
+        } else if (t === "error") {
+          addBubble("meta", String(p));
+        }
+      };
+    }
+
+    async function send() {
+      const text = $("text").value.trim();
+      const images = pendingImages.splice(0, pendingImages.length);
+      if (!text && !images.length) return;
+      addBubble("you", text || "(image)");
+      images.forEach(() => { /* preview already optional */ });
+      $("text").value = "";
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "message", text, images }));
+      } else {
+        const r = await fetch("/api/message", {
+          method: "POST",
+          headers: { ...authHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify({ text, images }),
+        });
+        if (!r.ok) addBubble("meta", "Send failed: " + r.status);
+      }
+    }
+
+    $("connect").onclick = connect;
+    $("paste").onclick = async () => {
+      try { $("token").value = await navigator.clipboard.readText(); } catch (_) {}
+    };
+    $("send").onclick = send;
+    $("text").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+    });
+    $("attach").onclick = () => $("file").click();
+    $("file").onchange = async () => {
+      const f = $("file").files[0];
+      if (!f) return;
+      const b64 = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(String(r.result).split(",")[1] || "");
+        r.onerror = rej;
+        r.readAsDataURL(f);
+      });
+      pendingImages.push(b64);
+      addBubble("meta", "Image attached — send when ready");
+      $("file").value = "";
+    };
+
+    if (token) connect();
+  </script>
+</body>
+</html>

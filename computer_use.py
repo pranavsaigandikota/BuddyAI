@@ -96,9 +96,13 @@ Rules:
 - "thought": max 15 words.
 - First make sure the right app is in front: focus it (by its name from the open-windows list), open_app, or open_url. For web lookups go straight to open_url with a search URL.
 - Look at the screenshot carefully; only click things you can actually see right now. Prefer keyboard shortcuts and open_url when they are faster.
+- The goal is an instruction for you to execute. For weather or any public web lookup, open the search URL as your first action. Never paste a screen-control command into a chat or another assistant.
 - To start a program use open_app (not the Run dialog or Start menu).
 - If an action had no visible effect, or you already tried something twice, use a different approach (or lookup).
 - Only touch what the goal needs. Never close, minimise, save or change other windows; if one is in the way, use focus to bring the right window forward. Closing pop-ups/banners inside the page you're working in is fine.
+- For any reference, use only Google search, Google Images, or YouTube. Do not open other links from the results.
+- For a picture, open the Google Images preview and right-click the displayed image. Choose Save image as, select a distinct local filename in Downloads, and confirm with Enter in the Windows file dialog. Report the full saved path after the browser confirms the download.
+- For a video, open YouTube search or the watch URL only. Do not click Download and do not leave YouTube. Report the watch URL. The local save turns that URL into an MP4 or MP3.
 - Never interact with the JARVIS panel. Never type passwords or guess personal data.
 - Stop with done as soon as the goal is met; don't do extra things the user didn't ask for."""
 
@@ -307,6 +311,19 @@ class ComputerAgent:
                 if kind == "done":
                     result = TaskResult("done", act.get("summary") or "Done.", steps)
                     break
+                repeated_url = kind == "open_url" and any(
+                    step.action.get("action") == "open_url"
+                    and step.action.get("text", "").rstrip("/") == act.get("text", "").rstrip("/")
+                    for step in steps
+                )
+                if repeated_url:
+                    attempts = sum(step.note == "Page already opened; inspect it before choosing a different action."
+                                   for step in steps)
+                    if attempts:
+                        result = self._stuck("I kept returning to a page I had already opened, so I stopped without completing the task.", steps)
+                        break
+                    steps.append(Step(n, act, "Page already opened; inspect it before choosing a different action.", False))
+                    continue
                 stuck = ""
                 if kind == "ask_user":
                     question = act.get("summary") or ""
@@ -316,7 +333,7 @@ class ComputerAgent:
                     stuck = question  # a how-do-I question: look it up instead of interrupting the user
                 elif self._repeating(steps, act):
                     if lookups >= 2:
-                        result = TaskResult("failed", "I kept trying the same thing without progress, so I stopped.", steps)
+                        result = self._stuck("I kept trying the same thing without progress, so I stopped.", steps)
                         break
                     stuck = "repeating myself"
                 if kind == "lookup" or stuck:
@@ -346,21 +363,28 @@ class ComputerAgent:
                 steps.append(Step(n, act, note, changed))
                 log.info("   -> %s (%s, step total %.1fs)", note[:120], "changed" if changed else "no change", time.perf_counter() - t_step)
                 if no_change >= 3:
-                    result = TaskResult("failed", "The last few actions didn't change anything on screen, so I stopped.", steps)
+                    result = self._stuck("The last few actions didn't change anything on screen, so I stopped.", steps)
                     break
             else:
-                result = TaskResult("failed", f"I hit my limit of {AGENT.max_steps} steps before finishing.", steps)
+                result = self._stuck(f"I hit my limit of {AGENT.max_steps} steps before finishing.", steps)
         except asyncio.CancelledError:
             result = TaskResult("stopped", "Stopped." if self._cancel_reason == "stopped" else self._cancel_reason, steps)
         except Exception as e:
             log.exception("task crashed")
-            result = TaskResult("failed", f"Something broke while working on it: {e}", steps)
+            result = self._stuck(f"Something broke while working on it: {e}", steps)
         finally:
             bus.emit("agent_end", None)
         log.info("task %s after %d steps in %.1fs: %s", result.status, len(result.steps), time.perf_counter() - t0, result.summary)
         if self.on_finished:
             self.on_finished(result, goal)
         return result
+
+    def _stuck(self, summary: str, steps: list[Step]) -> TaskResult:
+        from builder import ask_builder
+        tried = "\n".join(step.note for step in steps[-8:])
+        if ask_builder(self.goal, summary, tried):
+            summary = "I'm asking the builder how to do this so I can do it next time."
+        return TaskResult("failed", summary, steps)
 
     async def _decide(self, goal: str, steps: list[Step], shot: Image.Image, n: int) -> dict:
         b64 = await asyncio.to_thread(to_b64_jpeg, shot, 80, AGENT.screenshot_max_side)
@@ -464,6 +488,11 @@ class ComputerAgent:
 
     def _execute(self, a: dict, mon: Monitor) -> str:
         kind = a["action"]
+        if kind == "type" and re.match(
+            r"\s*(?:hey[\s,]+jarvis|(?:please\s+)?take control of (?:my|the|your|the user.s) screen)\b",
+            a.get("text") or "", re.I,
+        ) and not re.search(r"\b(?:type|write|transcribe|quote)\b", self.goal, re.I):
+            return "refused: execute the screen-control instruction directly; for web searches use open_url"
         if kind == "wait":
             time.sleep(1.5)
             return "waited"
@@ -471,6 +500,11 @@ class ComputerAgent:
             text = (a.get("text") or "").strip()
             if not text:
                 return "no target given"
+            if kind == "open_url":
+                from apps import navigation_block
+                blocked = navigation_block(text)
+                if blocked:
+                    return blocked
             note = self._pc_sync(kind, text, {}) if kind != "focus" else ""
             hwnd = self._wait_for_window(text, kind)
             if hwnd:
@@ -491,6 +525,9 @@ class ComputerAgent:
             self._target_hwnd = _root_window(px, py) or self._target_hwnd
             self._engaged = True
 
+            if kind == "type" and not a.get("enter") and self._uia_set_value(px, py, a.get("text") or ""):
+                bus.emit("agent_click", {"x": px, "y": py})
+                return "entered text (accessibility; system keyboard untouched)"
             if kind == "scroll":
                 amount = max(1, min(10, int(a.get("amount") or 3)))
                 self._borrow_mouse(px, py, lambda: pyautogui.scroll((amount if a.get("direction") == "up" else -amount) * 120))
@@ -637,6 +674,25 @@ class ComputerAgent:
         except Exception as e:
             log.debug("uia click failed: %s", e)
         return False
+
+    @staticmethod
+    def _uia_set_value(px: int, py: int, text: str) -> bool:
+        """Set a supported edit field directly without focus, clipboard, or keystrokes."""
+        if not AGENT.prefer_accessibility_clicks:
+            return False
+        try:
+            import uiautomation as auto
+            ctrl = auto.ControlFromPoint(px, py)
+            if not ctrl or ctrl.ControlTypeName != "EditControl" or ctrl.IsPassword:
+                return False
+            pattern = ctrl.GetValuePattern()
+            if not pattern or pattern.IsReadOnly:
+                return False
+            pattern.SetValue(text)
+            return True
+        except Exception as exc:
+            log.debug("uia text entry unavailable: %s", exc)
+            return False
 
     @staticmethod
     def _single_line_field(px: int, py: int) -> bool:
