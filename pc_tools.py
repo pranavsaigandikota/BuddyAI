@@ -25,12 +25,24 @@ import mcp_client
 from config import DATA_DIR, LLM
 
 RESEARCH_FILE = DATA_DIR / "research.json"
-DEFAULT_REASONING_MODEL = "gpt-oss:20b"
-DEFAULT_CODING_MODEL = "qwen3-coder:30b"
+DEFAULT_REASONING_MODEL = "qwen3:4b"
+DEFAULT_CODING_MODEL = "qwen2.5-coder:3b"
 DEFAULT_CTX = RESEARCH_CTX = LLM.num_ctx
 DEFAULT_WORK_DIR = Path.home() / "Documents" / "BuddyAI Workspace"
 
-VRAM_CAP_MIB = 13500  # stay comfortably below 14 GB with breathing room
+VRAM_CAP_MIB = 13500  # upper fallback if GPU total VRAM cannot be queried
+
+
+def effective_ctx() -> int:
+    """VRAM-safe context window for the current PC (unless overridden by JARVIS_NUM_CTX)."""
+    if os.environ.get("JARVIS_NUM_CTX"):
+        return LLM.num_ctx
+    try:
+        import hw_setup
+
+        return hw_setup.recommended_num_ctx(hw_setup.detect_specs())
+    except Exception:
+        return LLM.num_ctx
 
 TOOLS_PROMPT = """You run locally on the user's own Windows PC with full access to this machine and the web.
 You have tools to list folders, find, read, create, edit, move and delete files, search inside files, run PowerShell commands, open apps or URLs, search the web, read web pages, and use any connected MCP tools.
@@ -156,33 +168,44 @@ def installed_models() -> set[str]:
         return set()
 
 
+_CODING_RE = re.compile(
+    r"\b(code|script|python|javascript|typescript|react|node\.?js|fastapi|django|flask|sql|regex|bug|debug|refactor|"
+    r"compile|stack ?trace|traceback|exception|unit ?test|pytest|git|commit|pull ?request|dockerfile|api ?endpoint|"
+    r"backend|frontend|html|css|c\+\+|rust|golang|java|powershell ?script|function|class|algorithm)\b",
+    re.I,
+)
+_REASONING_RE = re.compile(
+    r"\b(think (?:deeply|carefully|hard|through)|deep(?:ly)? analyze|reason(?:ing)?|compare|trade-?offs?|"
+    r"pros and cons|architecture|system design|strategy|roadmap|prove|derive|math(?:ematical)?|equation|"
+    r"multi-?step|evaluate|critique|research|in-?depth|comprehensive|detailed plan|why does)\b",
+    re.I,
+)
+
+
 def classify_task(user_text: str) -> str:
-    """Use the fast local chat model to route a request to 'coding', 'reasoning', or 'chat'."""
-    if not (user_text or "").strip():
+    """Zero-latency heuristic router: keeps normal chat/PC commands on the fast model,
+    escalating to specialist models only when real coding or deeper thinking is requested."""
+    text = (user_text or "").strip()
+    if not text:
         return "chat"
-    try:
-        res = _ollama("/api/chat", {
-            "model": LLM.model,
-            "stream": False,
-            "options": {"temperature": 0, "num_predict": 8, "num_ctx": DEFAULT_CTX},
-            "messages": [
-                {"role": "system", "content": (
-                    "Classify the user's request into exactly one word:\n"
-                    "- coding: writing, debugging, refactoring, reviewing code, scripts, git, or software repos\n"
-                    "- reasoning: deep analysis, research, strategy, math, architecture, or complex multi-step thinking\n"
-                    "- chat: quick questions, casual conversation, or simple tasks\n"
-                    "Reply with ONLY one word: coding, reasoning, or chat."
-                )},
-                {"role": "user", "content": user_text[:1200]},
-            ],
-        })
-        word = ((res.get("message") or {}).get("content") or "").strip().lower()
-        for label in ("coding", "reasoning", "chat"):
-            if label in word:
-                return label
-    except Exception:
-        pass
+    if _CODING_RE.search(text):
+        return "coding"
+    if _REASONING_RE.search(text) or len(text) > 500:
+        return "reasoning"
     return "chat"
+
+
+def _match_installed(name: str, avail: set[str]) -> str | None:
+    if not name:
+        return None
+    if name in avail:
+        return name
+    bare = name.removesuffix(":latest")
+    if bare in avail:
+        return bare
+    if f"{bare}:latest" in avail:
+        return f"{bare}:latest"
+    return None
 
 
 def pick_model(
@@ -192,41 +215,41 @@ def pick_model(
     *,
     small_first: bool = True,
 ) -> tuple[str, str, bool]:
-    """Return (model_name, task_label, should_offload) for a turn.
-
-    When ``small_first`` is True and the task is ``chat``, prefers a fast small model
-    (if installed and historically reliable in ``trace_logger``) before escalating.
-    """
+    """Return (model_name, task_label, should_offload) using adaptive hardware + learned usage."""
     cfg = routing_settings()
+    if not cfg["auto_route"] and not deep:
+        return default_model, "", False
+    try:
+        import auto_runtime
+
+        avail = sorted(installed_models())
+        chosen, label, is_power = auto_runtime.choose_auto_model(
+            user_text,
+            primary_model=default_model,
+            reasoning_model=cfg["reasoning_model"],
+            coding_model=cfg["coding_model"],
+            installed=avail,
+            deep=deep,
+        )
+        return chosen, label, is_power or (chosen != default_model)
+    except Exception:
+        pass
     avail = installed_models()
     if deep:
-        target = cfg["reasoning_model"]
-        if target in avail or not avail:
-            return target, "deep research", target != default_model
+        target = _match_installed(cfg["reasoning_model"], avail)
+        if target or not avail:
+            chosen = target or cfg["reasoning_model"]
+            return chosen, "deep research", chosen != default_model
         return default_model, "deep research", False
-    if not cfg["auto_route"]:
-        return default_model, "", False
     task = classify_task(user_text)
     if task == "coding":
-        target = cfg["coding_model"]
-        if target in avail and target != default_model:
+        target = _match_installed(cfg["coding_model"], avail)
+        if target and target != default_model:
             return target, "coding", True
     elif task == "reasoning":
-        target = cfg["reasoning_model"]
-        if target in avail and target != default_model:
-            return target, "reasoning", True
-    elif small_first and task == "chat":
-        # Check trace stats for a fast small model that succeeds >= 80% of the time
-        try:
-            from trace_logger import traces
-            stats = {s["model"]: s for s in traces.routing_stats("chat")}
-        except Exception:
-            stats = {}
-        for cand in ("qwen3:4b", "qwen2.5:1.5b", "qwen2.5vl:3b"):
-            if cand in avail and cand != default_model:
-                st = stats.get(cand)
-                if st is None or (st["runs"] >= 3 and st["success_rate"] >= 0.8):
-                    return cand, "fast-first", True
+        target = _match_installed(cfg["reasoning_model"], avail)
+        if target and target != default_model:
+            return target, "thinking", True
     return default_model, "", False
 
 
@@ -250,9 +273,29 @@ def vram_used_mib() -> int:
         return 0
 
 
+def _vram_cap_mib() -> int:
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        total = int(float((r.stdout or "").strip().splitlines()[0].strip()))
+        return max(1024, int(total * 0.82))
+    except Exception:
+        return VRAM_CAP_MIB
+
+
 def enforce_vram_budget(keep_model: str = "") -> None:
-    """Unload other Ollama models if GPU VRAM is at or above VRAM_CAP_MIB (~13.2 GB)."""
-    if vram_used_mib() < VRAM_CAP_MIB:
+    """Proactively offload competing Ollama models so ``keep_model`` fits inside VRAM."""
+    if keep_model:
+        try:
+            import auto_runtime
+
+            auto_runtime.prepare_for_model(keep_model, is_power_task=False, host=LLM.host)
+            return
+        except Exception:
+            pass
+    if vram_used_mib() < _vram_cap_mib():
         return
     try:
         loaded = [m.get("name", "") for m in _ollama("/api/ps").get("models", [])]

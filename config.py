@@ -42,12 +42,20 @@ def _env(name: str, default):
 @dataclass(frozen=True)
 class LLMConfig:
     host: str = _env("OLLAMA_HOST", "http://127.0.0.1:11434")
-    # Instruct only: the plain "qwen3-vl:8b" tag is the thinking variant (slow <think> monologue).
-    model: str = _env("LLM_MODEL", "qwen3-vl:8b-instruct")
-    fallback_models: tuple[str, ...] = ()
+    # Universal lowest default that runs on virtually every PC; hw_setup benchmarks the PC
+    # and suggests the fastest comfortable model that fits in VRAM (with optional thinking model).
+    model: str = _env("LLM_MODEL", "qwen2.5:0.5b")
+    fallback_models: tuple[str, ...] = (
+        "qwen2.5:1.5b",
+        "qwen2.5:3b",
+        "qwen3:1.7b",
+        "qwen3:4b",
+        "qwen2.5vl:3b",
+        "qwen3-vl:8b-instruct",
+    )
     embed_model: str = _env("EMBED_MODEL", "nomic-embed-text")
     keep_alive: int = -1  # never unload
-    num_ctx: int = _env("NUM_CTX", 12288)  # every request uses this: a different num_ctx makes Ollama reload the model
+    num_ctx: int = _env("NUM_CTX", 4096)  # safe baseline; hw_setup scales by GPU VRAM (2048–12288)
     # Server-side flags; these must be set in the environment of `ollama serve`
     # (run scripts/setup_ollama.ps1 once). Listed here for documentation/diagnostics.
     server_env: dict = field(default_factory=lambda: {

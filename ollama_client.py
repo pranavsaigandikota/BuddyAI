@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import time
 from typing import Any, AsyncIterator
+import urllib.error
+import urllib.request
 
 import httpx
 
@@ -16,6 +20,88 @@ import cloud_brain
 from config import LLM
 
 log = logging.getLogger("jarvis.ollama")
+
+_SCHEMA_FORMAT_ERR = ("chatrequest.format", "cannot unmarshal object into go struct field")
+_JSON_SCHEMA_SUPPORT_CACHE: dict[str, bool] = {}
+
+
+def _parse_semver(ver: str) -> tuple[int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", ver or "")
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def _is_format_object_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(tok in low for tok in _SCHEMA_FORMAT_ERR)
+
+
+def _is_embed_model(name: str) -> bool:
+    low = (name or "").lower()
+    return "embed" in low or "bge-" in low
+
+
+def _apply_format_compat(
+    messages: list[dict], fmt: Any, supports_schema: bool
+) -> tuple[list[dict], Any]:
+    """Downgrade dict JSON Schema ``format`` to ``"json"`` + schema instruction for Ollama < 0.5.0."""
+    if not isinstance(fmt, dict) or supports_schema:
+        return messages, fmt
+    schema_txt = json.dumps(fmt, ensure_ascii=False)
+    instruction = (
+        "Respond with ONLY a single valid JSON object (no markdown fences, no prose) "
+        f"matching this JSON Schema:\n{schema_txt}"
+    )
+    patched = [dict(m) for m in messages]
+    if patched and patched[0].get("role") == "system":
+        patched[0]["content"] = f"{patched[0].get('content', '').rstrip()}\n\n{instruction}".strip()
+    else:
+        patched.insert(0, {"role": "system", "content": instruction})
+    return patched, "json"
+
+
+def _strip_think_if_needed(body: dict, err_text: str) -> bool:
+    if "think" in body and "think" in (err_text or "").lower():
+        body.pop("think", None)
+        return True
+    return False
+
+
+def post_chat_sync(host: str, body: dict, timeout: int = 300) -> dict:
+    """Synchronous ``POST /api/chat`` with automatic fallback for older Ollama versions."""
+    base = host.rstrip("/")
+    supports_schema = _JSON_SCHEMA_SUPPORT_CACHE.get(base, True)
+    req_body = dict(body)
+    orig_messages = req_body.get("messages") or []
+    orig_fmt = req_body.get("format")
+
+    for attempt in range(3):
+        msgs, fmt = _apply_format_compat(orig_messages, orig_fmt, supports_schema)
+        req_body["messages"] = msgs
+        if fmt is None:
+            req_body.pop("format", None)
+        else:
+            req_body["format"] = fmt
+        req = urllib.request.Request(
+            f"{base}/api/chat",
+            data=json.dumps(req_body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            err_text = e.read().decode("utf-8", "replace")
+            if attempt < 2 and isinstance(orig_fmt, dict) and supports_schema and _is_format_object_error(err_text):
+                supports_schema = False
+                _JSON_SCHEMA_SUPPORT_CACHE[base] = False
+                log.info("Ollama server does not support JSON Schema format objects; falling back to format='json'")
+                continue
+            if attempt < 2 and _strip_think_if_needed(req_body, err_text):
+                continue
+            raise OllamaError(f"chat failed ({e.code}): {err_text[:300]}") from e
+    raise OllamaError("chat failed")
 
 
 class OllamaError(RuntimeError):
@@ -28,7 +114,21 @@ class OllamaClient:
         self._client = httpx.AsyncClient(base_url=self.host, timeout=httpx.Timeout(LLM.request_timeout_s, connect=5.0))
         self.model = LLM.model
         self.supports_think_flag = True
+        self.supports_json_schema_format = _JSON_SCHEMA_SUPPORT_CACHE.get(self.host, True)
+        self.server_version = ""
+        self.num_ctx = self._resolve_num_ctx()
         self.last_metrics: dict[str, Any] = {}
+
+    @staticmethod
+    def _resolve_num_ctx() -> int:
+        if os.environ.get("JARVIS_NUM_CTX"):
+            return LLM.num_ctx
+        try:
+            import hw_setup
+
+            return hw_setup.recommended_num_ctx(hw_setup.detect_specs())
+        except Exception:
+            return LLM.num_ctx
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -37,23 +137,75 @@ class OllamaClient:
     async def version(self) -> str:
         r = await self._client.get("/api/version")
         r.raise_for_status()
-        return r.json().get("version", "?")
+        ver = r.json().get("version", "?")
+        self.server_version = ver
+        parsed = _parse_semver(ver)
+        if parsed is not None:
+            # Structured JSON Schema `format` objects require Ollama >= 0.5.0.
+            self.supports_json_schema_format = parsed >= (0, 5, 0)
+            _JSON_SCHEMA_SUPPORT_CACHE[self.host] = self.supports_json_schema_format
+            # `think` boolean parameter was added in Ollama >= 0.9.0.
+            if parsed < (0, 9, 0):
+                self.supports_think_flag = False
+            if parsed < (0, 5, 0):
+                log.warning(
+                    "Ollama %s is outdated (< 0.5.0); using format='json' compatibility mode. "
+                    "Upgrade Ollama for native structured outputs and better VRAM use.",
+                    ver,
+                )
+        return ver
 
-    async def list_models(self) -> list[str]:
+    async def list_models(self) -> list[dict]:
         r = await self._client.get("/api/tags")
         r.raise_for_status()
-        return [m["name"] for m in r.json().get("models", [])]
+        return r.json().get("models", [])
+
+    async def list_model_names(self) -> list[str]:
+        return [m["name"] for m in await self.list_models() if m.get("name")]
 
     async def resolve_model(self) -> str:
-        """Use the configured model, else the first installed fallback."""
-        installed = await self.list_models()
+        """Pick the saved chat model, else universal default, else smallest compatible installed model."""
+        raw_models = await self.list_models()
+        installed = [m["name"] for m in raw_models if m.get("name")]
         names = set(installed) | {n.removesuffix(":latest") for n in installed}
+
+        preferred: list[str] = []
+        try:
+            import pc_tools
+
+            saved = pc_tools.chat_model()
+            if saved:
+                preferred.append(saved)
+        except Exception:
+            pass
         for cand in (LLM.model, *LLM.fallback_models):
+            if cand and cand not in preferred:
+                preferred.append(cand)
+
+        for cand in preferred:
+            bare = cand.removesuffix(":latest")
             if cand in names:
-                self.model = cand
-                return cand
+                self.model = cand if cand in installed else f"{bare}:latest" if f"{bare}:latest" in installed else cand
+                return self.model
+            if bare in names:
+                self.model = bare if bare in installed else f"{bare}:latest"
+                return self.model
+
+        # Last resort: pick the smallest non-embedding model currently installed so Buddy still boots.
+        chat_entries = [m for m in raw_models if m.get("name") and not _is_embed_model(m["name"])]
+        if chat_entries:
+            chat_entries.sort(key=lambda m: int(m.get("size") or 0))
+            self.model = chat_entries[0]["name"]
+            log.warning(
+                "Configured model (%s) is not installed; using smallest installed model %s. "
+                "Open Settings -> Detect PC & recommend to install a better fit.",
+                preferred[0] if preferred else LLM.model,
+                self.model,
+            )
+            return self.model
+
         raise OllamaError(
-            f"None of the configured models are installed ({LLM.model}). Run: ollama pull {LLM.model}"
+            f"No Ollama chat models are installed (default: {LLM.model}). Run: ollama pull {LLM.model}"
         )
 
     async def warm_up(self) -> None:
@@ -63,7 +215,7 @@ class OllamaClient:
         if gpu_reserved():
             return
         await self._client.post("/api/chat", json={"model": self.model, "messages": [], "keep_alive": LLM.keep_alive,
-                                                   "options": {"num_ctx": LLM.num_ctx}})
+                                                   "options": {"num_ctx": self.num_ctx}})
         try:
             await self.embed(["warm up"])
         except Exception as e:
@@ -77,7 +229,7 @@ class OllamaClient:
             "repeat_penalty": LLM.repeat_penalty,
             "frequency_penalty": LLM.frequency_penalty,
             "num_predict": LLM.max_tokens,
-            "num_ctx": LLM.num_ctx,
+            "num_ctx": self.num_ctx,
         }
         if overrides:
             opts.update(overrides)
@@ -91,11 +243,27 @@ class OllamaClient:
     def _payload(self, messages, tools, options, stream, fmt) -> dict:
         from openjutsu import gpu_reserved
 
+        cleaned = self._clean_messages(messages)
+        cleaned, compat_fmt = _apply_format_compat(cleaned, fmt, self.supports_json_schema_format)
+        keep_alive: int | str = LLM.keep_alive
+        try:
+            import auto_runtime
+
+            primary = ""
+            try:
+                import pc_tools
+
+                primary = pc_tools.chat_model()
+            except Exception:
+                pass
+            keep_alive = auto_runtime.keep_alive_for(self.model, primary_model=primary)
+        except Exception:
+            pass
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": self._clean_messages(messages),
+            "messages": cleaned,
             "stream": stream,
-            "keep_alive": LLM.keep_alive,
+            "keep_alive": keep_alive,
             "options": self._options(options),
         }
         if gpu_reserved():
@@ -103,8 +271,8 @@ class OllamaClient:
             body["keep_alive"] = 0
         if tools:
             body["tools"] = tools
-        if fmt is not None:
-            body["format"] = fmt
+        if compat_fmt is not None:
+            body["format"] = compat_fmt
         if self.supports_think_flag:
             body["think"] = False
         return body
@@ -135,17 +303,54 @@ class OllamaClient:
         ttft_ms = 0.0
         load_ms = 0.0
         prompt_eval_ms = 0.0
+        eval_dur_s = 0.0
         tokens_out = 0
         cause_hint = ""
         try:
-            for attempt in range(2):
+            import auto_runtime
+
+            auto_runtime.prepare_for_model(
+                active_model,
+                is_power_task=(category in ("coding", "reasoning", "deep research", "vision")),
+                host=self.host,
+            )
+            auto_runtime.evictor.touch(active_model)
+        except Exception:
+            pass
+        try:
+            for attempt in range(3):
                 body = self._payload(messages, tools, options, True, None)
-                async with self._client.stream("POST", "/api/chat", json=body) as r:
+                try:
+                    stream_ctx = self._client.stream("POST", "/api/chat", json=body)
+                    r = await stream_ctx.__aenter__()
+                except httpx.ConnectError as conn_err:
+                    if attempt == 0:
+                        try:
+                            import auto_runtime
+
+                            healed, _ = auto_runtime.ensure_ollama_healthy(self.host, wait_s=10.0)
+                            if healed:
+                                continue
+                        except Exception:
+                            pass
+                    raise OllamaError(f"Ollama unreachable: {conn_err}") from conn_err
+                try:
                     if r.status_code != 200:
                         err = (await r.aread()).decode(errors="replace")
-                        if attempt == 0 and "think" in err and self.supports_think_flag:
+                        if attempt < 2 and "think" in err.lower() and self.supports_think_flag:
                             self.supports_think_flag = False
                             continue
+                        try:
+                            import auto_runtime
+
+                            low_err = err.lower()
+                            auto_runtime.ledger.record_run(
+                                active_model, category, ok=False,
+                                oom=("out of memory" in low_err or "cuda" in low_err and "memory" in low_err),
+                                error=err[:240],
+                            )
+                        except Exception:
+                            pass
                         raise OllamaError(f"chat failed ({r.status_code}): {err[:300]}")
                     async for line in r.aiter_lines():
                         if not line.strip():
@@ -159,6 +364,7 @@ class OllamaClient:
                         if chunk.get("done"):
                             load_ms = (chunk.get("load_duration") or 0) / 1e6
                             prompt_eval_ms = (chunk.get("prompt_eval_duration") or 0) / 1e6
+                            eval_dur_s = (chunk.get("eval_duration") or 0) / 1e9
                             tokens_out = int(chunk.get("eval_count") or 0)
                             if load_ms > 1500:
                                 cause_hint = "model_reload"
@@ -173,6 +379,7 @@ class OllamaClient:
                                 )
                         yield chunk
                     total_ms = (time.perf_counter() - t0) * 1000.0
+                    tok_s = round(tokens_out / eval_dur_s, 1) if eval_dur_s > 0 else 0.0
                     self.last_metrics = {
                         "model": active_model,
                         "ttft_ms": round(ttft_ms, 1),
@@ -180,6 +387,7 @@ class OllamaClient:
                         "load_ms": round(load_ms, 1),
                         "prompt_eval_ms": round(prompt_eval_ms, 1),
                         "tokens_out": tokens_out,
+                        "tokens_per_sec": tok_s,
                         "cause_hint": cause_hint,
                     }
                     traces.record(
@@ -188,7 +396,18 @@ class OllamaClient:
                         prompt_eval_ms=prompt_eval_ms, tokens_out=tokens_out,
                         power_watts=sample_gpu_watts(), cause_hint=cause_hint,
                     )
+                    try:
+                        import auto_runtime
+
+                        auto_runtime.ledger.record_run(
+                            active_model, category, ok=True,
+                            ttft_ms=ttft_ms, tokens_per_sec=tok_s, load_ms=load_ms,
+                        )
+                    except Exception:
+                        pass
                     return
+                finally:
+                    await stream_ctx.__aexit__(None, None, None)
         finally:
             self.model = orig_model
 
@@ -238,17 +457,77 @@ class OllamaClient:
             self.model = orig
 
     async def chat(
-        self, messages: list[dict], options: dict | None = None, fmt: Any = None, tools: list[dict] | None = None
+        self, messages: list[dict], options: dict | None = None, fmt: Any = None, tools: list[dict] | None = None,
+        *, model_override: str | None = None, category: str = "chat",
     ) -> dict:
-        for attempt in range(2):
-            r = await self._client.post("/api/chat", json=self._payload(messages, tools, options, False, fmt))
-            if r.status_code != 200:
-                if attempt == 0 and "think" in r.text and self.supports_think_flag:
-                    self.supports_think_flag = False
-                    continue
-                raise OllamaError(f"chat failed ({r.status_code}): {r.text[:300]}")
-            return r.json().get("message", {})
-        raise OllamaError("chat failed")
+        orig_model = self.model
+        if model_override:
+            self.model = model_override
+        active_model = self.model
+        t0 = time.perf_counter()
+        try:
+            import auto_runtime
+
+            auto_runtime.evictor.touch(active_model)
+        except Exception:
+            pass
+        try:
+            for attempt in range(3):
+                try:
+                    r = await self._client.post("/api/chat", json=self._payload(messages, tools, options, False, fmt))
+                except httpx.ConnectError as conn_err:
+                    if attempt == 0:
+                        try:
+                            import auto_runtime
+
+                            healed, _ = auto_runtime.ensure_ollama_healthy(self.host, wait_s=10.0)
+                            if healed:
+                                continue
+                        except Exception:
+                            pass
+                    raise OllamaError(f"Ollama unreachable: {conn_err}") from conn_err
+                if r.status_code != 200:
+                    err = r.text
+                    if attempt < 2 and isinstance(fmt, dict) and self.supports_json_schema_format and _is_format_object_error(err):
+                        self.supports_json_schema_format = False
+                        _JSON_SCHEMA_SUPPORT_CACHE[self.host] = False
+                        log.info("Ollama server does not support JSON Schema format objects; retrying with format='json'")
+                        continue
+                    if attempt < 2 and "think" in err.lower() and self.supports_think_flag:
+                        self.supports_think_flag = False
+                        continue
+                    try:
+                        import auto_runtime
+
+                        low_err = err.lower()
+                        auto_runtime.ledger.record_run(
+                            active_model, category, ok=False,
+                            oom=("out of memory" in low_err or ("cuda" in low_err and "memory" in low_err)),
+                            error=err[:240],
+                        )
+                    except Exception:
+                        pass
+                    raise OllamaError(f"chat failed ({r.status_code}): {err[:300]}")
+                data = r.json()
+                try:
+                    import auto_runtime
+
+                    eval_dur_s = (data.get("eval_duration") or 0) / 1e9
+                    eval_count = int(data.get("eval_count") or 0)
+                    tok_s = round(eval_count / eval_dur_s, 1) if eval_dur_s > 0 else 0.0
+                    load_ms = (data.get("load_duration") or 0) / 1e6
+                    auto_runtime.ledger.record_run(
+                        active_model, category, ok=True,
+                        ttft_ms=(time.perf_counter() - t0) * 1000.0,
+                        tokens_per_sec=tok_s,
+                        load_ms=load_ms,
+                    )
+                except Exception:
+                    pass
+                return data.get("message", {})
+            raise OllamaError("chat failed")
+        finally:
+            self.model = orig_model
 
     async def describe_image(self, image_b64: str, prompt: str, max_tokens: int = 120) -> str:
         """One-shot vision question that never touches conversation history."""

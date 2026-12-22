@@ -13,11 +13,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from config import DATA_DIR
+from config import DATA_DIR, ROOT
 
 log = logging.getLogger("jarvis.skills")
 
 SKILLS_DIR = DATA_DIR / "skills"
+BUILTIN_SKILLS_DIR = ROOT / "skills"
 
 # Security scanner patterns for skill files (Hermes-style pre-load scan)
 SKILL_DANGER_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -148,33 +149,35 @@ def to_skill_markdown(skill: dict) -> str:
 def all_skills() -> list[dict]:
     out: list[dict] = []
     seen_slugs: set[str] = set()
-    if not SKILLS_DIR.exists():
-        return out
-    # Prefer agentskills.io SKILL.md directories first
-    for md_path in sorted(SKILLS_DIR.glob("*/SKILL.md")):
-        try:
-            sk = _load_md_skill(md_path)
-            if sk:
-                out.append(sk)
-                seen_slugs.add(sk["slug"])
-        except Exception as e:
-            log.warning("skill %s unreadable: %s", md_path, e)
+    for base in (SKILLS_DIR, BUILTIN_SKILLS_DIR):
+        if not base.exists():
+            continue
+        # Prefer agentskills.io SKILL.md directories first
+        for md_path in sorted(base.glob("*/SKILL.md")):
+            try:
+                sk = _load_md_skill(md_path)
+                if sk and sk["slug"] not in seen_slugs:
+                    out.append(sk)
+                    seen_slugs.add(sk["slug"])
+            except Exception as e:
+                log.warning("skill %s unreadable: %s", md_path, e)
     # Legacy JSON fallback
-    for p in sorted(SKILLS_DIR.glob("*.json")):
-        try:
-            raw = p.read_text(encoding="utf-8")
-            safe, findings = scan_skill_content(raw)
-            if not safe:
-                log.warning("blocked unsafe legacy skill %s: %s", p.name, findings)
-                continue
-            data = json.loads(raw)
-            s = slug(data.get("name") or p.stem)
-            if s not in seen_slugs:
-                data.setdefault("slug", s)
-                data.setdefault("format", "json")
-                out.append(data)
-        except Exception as e:
-            log.warning("skill %s unreadable: %s", p.name, e)
+    if SKILLS_DIR.exists():
+        for p in sorted(SKILLS_DIR.glob("*.json")):
+            try:
+                raw = p.read_text(encoding="utf-8")
+                safe, findings = scan_skill_content(raw)
+                if not safe:
+                    log.warning("blocked unsafe legacy skill %s: %s", p.name, findings)
+                    continue
+                data = json.loads(raw)
+                s = slug(data.get("name") or p.stem)
+                if s not in seen_slugs:
+                    data.setdefault("slug", s)
+                    data.setdefault("format", "json")
+                    out.append(data)
+            except Exception as e:
+                log.warning("skill %s unreadable: %s", p.name, e)
     return out
 
 
@@ -182,9 +185,10 @@ def get(name: str) -> dict | None:
     if not name:
         return None
     s = slug(name)
-    md_path = SKILLS_DIR / s / "SKILL.md"
-    if md_path.is_file():
-        return _load_md_skill(md_path)
+    for base in (SKILLS_DIR, BUILTIN_SKILLS_DIR):
+        md_path = base / s / "SKILL.md"
+        if md_path.is_file():
+            return _load_md_skill(md_path)
     p = SKILLS_DIR / f"{s}.json"
     if p.is_file():
         raw = p.read_text(encoding="utf-8")

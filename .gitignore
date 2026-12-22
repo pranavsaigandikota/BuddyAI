@@ -18,4 +18,5 @@ assets/voice_ref.txt
 
 # Generated release packages and local deployment linkage
 /dist/
+BuddyAI.exe
 .vercel/

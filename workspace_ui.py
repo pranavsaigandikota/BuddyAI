@@ -1203,6 +1203,12 @@ class WorkspaceWindow(QWidget):
         self._save_bots()
         if self.jarvis is not None and getattr(self.jarvis, "client", None) is not None:
             self.jarvis.client.model = model_name
+            try:
+                import hw_setup
+
+                self.jarvis.client.num_ctx = hw_setup.recommended_num_ctx(hw_setup.detect_specs())
+            except Exception:
+                pass
         self.models = list_chat_models()
         self._refresh_header()
         self._refresh_footer()
@@ -1224,16 +1230,26 @@ class WorkspaceWindow(QWidget):
         installed = pc_tools.installed_models()
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("Recommended Model for Your PC")
-        dlg.setMinimumWidth(460)
+        dlg.setWindowTitle("Buddy Hardware Benchmark & Model Setup")
+        dlg.setMinimumWidth(520)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
 
-        lay.addWidget(label(f"Detected: {specs.gpu_name} ({specs.vram_gb:.1f} GB VRAM) · {specs.ram_gb:.0f} GB RAM · {specs.cpu_cores} CPU threads", "caption"))
-        lay.addWidget(label(f"Tier: {rec.tier}", "h2"))
-        reason_lbl = label(rec.reason + (f"\n{rec.note}" if rec.note else ""), "caption")
-        reason_lbl.setWordWrap(True)
+        lay.addWidget(label(
+            f"Detected: {specs.gpu_name} ({specs.vram_gb:.1f} GB VRAM) · "
+            f"{specs.ram_gb:.0f} GB RAM · {specs.cpu_cores} CPU threads · ctx {rec.num_ctx}",
+            "caption", wrap=True,
+        ))
+        lay.addWidget(label(f"Recommended tier: {rec.tier}", "h2"))
+        bench_lbl = label("Running quick PC benchmark…", "caption", wrap=True)
+        lay.addWidget(bench_lbl)
+        reason_lbl = label(rec.reason + (f"\n{rec.note}" if rec.note else ""), "caption", wrap=True)
         lay.addWidget(reason_lbl)
+        lay.addWidget(label(
+            f"Universal safe default: {hw_setup.DEFAULT_UNIVERSAL_MODEL} (runs on any PC). "
+            f"Thinking model (only when needed): {rec.reasoning_model}.",
+            "caption", wrap=True,
+        ))
         if specs.vram_gb < 6 and not cloud_brain.active():
             tip = label("Tip: this PC can also use a free cloud brain for smarter, faster answers. "
                         "Turn it on later in Tools & MCP.", "caption", wrap=True)
@@ -1241,8 +1257,16 @@ class WorkspaceWindow(QWidget):
 
         picker = QComboBox()
         seen: set[str] = set()
-        choices: list[tuple[str, str]] = [(rec.chat_model, f"{rec.chat_model}  (Recommended)")]
+        choices: list[tuple[str, str]] = [
+            (rec.chat_model, f"{rec.chat_model}  (Suggested fast model for your PC)"),
+        ]
         seen.add(rec.chat_model)
+        if hw_setup.DEFAULT_UNIVERSAL_MODEL not in seen:
+            choices.append((
+                hw_setup.DEFAULT_UNIVERSAL_MODEL,
+                f"{hw_setup.DEFAULT_UNIVERSAL_MODEL}  (Universal default — runs on every PC)",
+            ))
+            seen.add(hw_setup.DEFAULT_UNIVERSAL_MODEL)
         for name, desc in hw_setup.MODEL_CATALOG:
             if name not in seen:
                 choices.append((name, f"{name}  — {desc}"))
@@ -1253,11 +1277,14 @@ class WorkspaceWindow(QWidget):
                 seen.add(name)
         for model_id, text in choices:
             picker.addItem(text, model_id)
-        lay.addWidget(label("Choose your default chat model:", "caption"))
+        lay.addWidget(label("Choose your default fast chat model:", "caption"))
         lay.addWidget(picker)
 
-        status_lbl = label("", "caption")
-        status_lbl.setWordWrap(True)
+        vram_warn = label("", "caption", wrap=True)
+        vram_warn.setStyleSheet("color: #f59e0b;")
+        lay.addWidget(vram_warn)
+
+        status_lbl = label("", "caption", wrap=True)
         lay.addWidget(status_lbl)
 
         bar = QProgressBar()
@@ -1267,10 +1294,19 @@ class WorkspaceWindow(QWidget):
 
         def _update_note() -> None:
             m = picker.currentData()
-            if m in installed or f"{m}:latest" in installed:
-                status_lbl.setText(f"{m} is already installed. Click OK to use it in chat.")
+            est = hw_setup.estimated_model_vram_gb(m)
+            if specs.vram_gb >= hw_setup.MIN_VRAM_GB and not hw_setup.model_fits_vram(m, specs):
+                vram_warn.setText(
+                    f"Heads up: {m} needs ~{est:.1f} GB VRAM, which exceeds your {specs.vram_gb:.1f} GB GPU. "
+                    "It will spill into system RAM and respond slowly."
+                )
+                vram_warn.show()
             else:
-                status_lbl.setText(f"{m} will be downloaded via Ollama when you click OK.")
+                vram_warn.hide()
+            if m in installed or f"{m}:latest" in installed:
+                status_lbl.setText(f"{m} is already installed (~{est:.1f} GB VRAM). Click Use model to activate it.")
+            else:
+                status_lbl.setText(f"{m} (~{est:.1f} GB VRAM) will be downloaded via Ollama when you click Install & use.")
 
         picker.currentIndexChanged.connect(lambda _: _update_note())
         _update_note()
@@ -1278,19 +1314,46 @@ class WorkspaceWindow(QWidget):
         btns = QHBoxLayout()
         btns.addStretch(1)
         skip_btn = QPushButton("Skip")
-        ok_btn = QPushButton("OK")
+        ok_btn = QPushButton("Install && use")
         ok_btn.setProperty("accent", True)
         btns.addWidget(skip_btn)
         btns.addWidget(ok_btn)
         lay.addLayout(btns)
 
+        def _sync_ok_label() -> None:
+            m = picker.currentData()
+            ok_btn.setText("Use model" if (m in installed or f"{m}:latest" in installed) else "Install && use")
+
+        picker.currentIndexChanged.connect(lambda _: _sync_ok_label())
+        _sync_ok_label()
         skip_btn.clicked.connect(dlg.reject)
 
         class _PullSignals(QObject):
             prog = pyqtSignal(int, str)
             done = pyqtSignal(bool, str)
+            bench = pyqtSignal(object)
 
         sig = _PullSignals(dlg)
+
+        def _on_bench(res: dict) -> None:
+            mode_lbl = "live Ollama" if res.get("mode") == "ollama_live" else "hardware micro-benchmark"
+            bench_lbl.setText(
+                f"Benchmark ({mode_lbl}): {res.get('measured_tier', rec.profile_tier)} tier · "
+                f"~{res.get('tokens_per_sec', 0):.1f} tok/s estimated · VRAM-safe ctx {res.get('recommended_num_ctx', rec.num_ctx)}"
+            )
+
+        sig.bench.connect(_on_bench)
+
+        def _run_bench() -> None:
+            try:
+                target = rec.chat_model if (rec.chat_model in installed or f"{rec.chat_model}:latest" in installed) else None
+                res = hw_setup.run_install_benchmark(model_name=target, save=True)
+                sig.bench.emit(res)
+            except Exception as exc:
+                sig.bench.emit({"mode": "error", "measured_tier": rec.profile_tier, "tokens_per_sec": 0.0,
+                                "recommended_num_ctx": rec.num_ctx, "error": str(exc)})
+
+        threading.Thread(target=_run_bench, daemon=True).start()
 
         def _on_prog(pct: int, text: str) -> None:
             if pct < 0:
@@ -1303,10 +1366,7 @@ class WorkspaceWindow(QWidget):
         def _on_done(ok: bool, err: str) -> None:
             if ok:
                 chosen = picker.currentData()
-                if chosen == rec.chat_model:
-                    self._apply_chat_model(chosen, rec.reasoning_model, rec.coding_model)
-                else:
-                    self._apply_chat_model(chosen)
+                self._apply_chat_model(chosen, rec.reasoning_model, rec.coding_model)
                 dlg.accept()
             else:
                 bar.hide()
@@ -3573,10 +3633,14 @@ class WorkspaceWindow(QWidget):
 
         self.tools_body.addWidget(group_label("Task-based model routing"))
         card_r, cv_r = make_card()
-        rec_btn = QPushButton("Detect PC && recommend")
+        rec_btn = QPushButton("Benchmark PC && recommend")
         rec_btn.clicked.connect(self._open_setup_dialog)
-        card_row(cv_r, "Hardware model recommendation", rec_btn, glyph="robot",
-                 sub=f"Active chat model: {rcfg['chat_model']} · Detects your GPU/VRAM and installs the best fit.")
+        card_row(cv_r, "Hardware benchmark & model setup", rec_btn, glyph="robot",
+                 sub=f"Active chat model: {rcfg['chat_model']} · Benchmarks GPU/VRAM so responses stay fast.")
+        heal_btn = QPushButton("Health check && auto-fix")
+        heal_btn.clicked.connect(self._run_health_check_dialog)
+        card_row(cv_r, "Self-healing & VRAM diagnostics", heal_btn, glyph="shield",
+                 sub="Verifies Ollama, GPU offloading, disk/RAM headroom, and auto-fixes common issues.")
         auto_sw = Switch(rcfg["auto_route"])
         auto_sw.toggled.connect(lambda on: pc_tools.set_routing_setting("auto_route", on))
         card_row(cv_r, "Auto-switch models by task", auto_sw, glyph="shuffle",
@@ -3645,6 +3709,57 @@ class WorkspaceWindow(QWidget):
                 rh.addWidget(rem)
                 card_row(cv2, s["name"], right, sub=sub, glyph="robot")
             self.tools_body.addWidget(card2)
+
+    def _run_health_check_dialog(self) -> None:
+        import auto_runtime
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Buddy AI Health Check & Auto-Fix")
+        dlg.setMinimumWidth(520)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(8)
+        status = label("Checking Ollama, GPU VRAM, disk, and model health…", "h2", wrap=True)
+        lay.addWidget(status)
+        body = label("", "caption", wrap=True)
+        lay.addWidget(body)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+
+        class _Sig(QObject):
+            done = pyqtSignal(object)
+
+        sig = _Sig(dlg)
+
+        def _render(rep: dict) -> None:
+            prof = rep.get("profile") or {}
+            specs = rep.get("specs") or {}
+            status.setText("All systems healthy" if rep.get("ok") else "Attention needed")
+            lines = [
+                f"GPU: {specs.get('gpu_name', '?')} ({specs.get('vram_gb', 0):.1f} GB VRAM, {rep.get('free_vram_gb', 0):.1f} GB free)",
+                f"RAM: {rep.get('free_ram_gb', 0):.1f} / {specs.get('ram_gb', 0):.1f} GB free · Disk: {rep.get('free_disk_gb', 0):.1f} GB free",
+                f"Ollama: {'online' if rep.get('ollama_ok') else 'offline'} ({rep.get('ollama_version') or '?'}) · ctx {prof.get('num_ctx', 0)} · max loaded {prof.get('max_loaded_models', 1)}",
+            ]
+            loaded = rep.get("loaded_models") or []
+            if loaded:
+                lines.append("Loaded in memory: " + ", ".join(
+                    f"{m['name']} ({m['gpu_pct']:.0f}% GPU)" for m in loaded
+                ))
+            if rep.get("actions_taken"):
+                lines.append("\nAuto-fixes applied:\n- " + "\n- ".join(rep["actions_taken"]))
+            if rep.get("warnings"):
+                lines.append("\nNotes:\n- " + "\n- ".join(rep["warnings"]))
+            body.setText("\n".join(lines))
+
+        sig.done.connect(_render)
+        threading.Thread(
+            target=lambda: sig.done.emit(auto_runtime.verify_and_heal(auto_start=True)),
+            daemon=True,
+        ).start()
+        dlg.exec()
 
     def _toggle_mcp(self, sid: str, on: bool) -> None:
         mcp_client.manager.set_enabled(sid, on)

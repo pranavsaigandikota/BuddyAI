@@ -2,6 +2,7 @@
 # Prompts which optional features to install so unused heavy dependencies are skipped.
 param(
     [string]$Features = "",
+    [switch]$NonInteractive,
     [switch]$SkipModelDownload,
     [switch]$NoShortcuts,
     [switch]$NoLaunch,
@@ -46,15 +47,50 @@ if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
 if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
     throw "Ollama was not found after installation. Restart Windows and run setup again."
 }
-Write-Host "Ollama installed."
+$ollamaVerText = (& ollama --version 2>&1 | Out-String)
+Write-Host "Ollama installed: $($ollamaVerText.Trim())"
+if ($ollamaVerText -match '(\d+)\.(\d+)(?:\.(\d+))?') {
+    $oMajor = [int]$Matches[1]
+    $oMinor = [int]$Matches[2]
+    if ($oMajor -eq 0 -and $oMinor -lt 5) {
+        Write-Host "Ollama $oMajor.$oMinor is older than 0.5.0. Attempting upgrade for full structured-output and VRAM support..." -ForegroundColor Yellow
+        try {
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+                & winget upgrade --id Ollama.Ollama -e --accept-source-agreements --accept-package-agreements
+            } elseif (-not $SkipModelDownload) {
+                $setup = "$env:TEMP\OllamaSetup.exe"
+                Invoke-WebRequest -Uri "https://ollama.com/download/OllamaSetup.exe" -OutFile $setup
+                Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/NORESTART" -Wait | Out-Null
+            }
+            Refresh-Path
+        } catch {
+            Write-Host "Could not auto-upgrade Ollama (Buddy will still run using compatibility mode)." -ForegroundColor Yellow
+        }
+    }
+}
 
-# 2. Configure Ollama flags for lower VRAM and consistent context
+# 2. Configure Ollama flags for lower VRAM and hardware-appropriate context
 Step "Configuring Ollama..."
+$ctxLen = "4096"
+try {
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $vramRaw = (& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+        $vramMiB = 0
+        if ([double]::TryParse(($vramRaw -as [string]).Trim(), [ref]$vramMiB)) {
+            if ($vramMiB -ge 15360) { $ctxLen = "12288" }
+            elseif ($vramMiB -ge 6144) { $ctxLen = "8192" }
+            elseif ($vramMiB -ge 2048) { $ctxLen = "4096" }
+            else { $ctxLen = "2048" }
+        }
+    } else {
+        $ctxLen = "2048"
+    }
+} catch {}
 $flags = @{
     OLLAMA_FLASH_ATTENTION = "1"
     OLLAMA_KV_CACHE_TYPE   = "q8_0"
     OLLAMA_KEEP_ALIVE      = "-1"
-    OLLAMA_CONTEXT_LENGTH  = "12288"
+    OLLAMA_CONTEXT_LENGTH  = $ctxLen
 }
 foreach ($k in $flags.Keys) {
     if (-not $NoPersistentSettings) { [Environment]::SetEnvironmentVariable($k, $flags[$k], "User") }
@@ -107,6 +143,10 @@ if ($Features -eq "all") {
         $p = $part.Trim().ToLower()
         if ($selected.ContainsKey($p)) { $selected[$p] = $true }
     }
+} elseif ($NonInteractive) {
+    $selected["voice"] = $true
+    $selected["coding"] = $true
+    Write-Host "Non-interactive setup: enabling default modules (voice, coding)." -ForegroundColor Gray
 } else {
     Write-Host "Core chat, memory, and screen context are always installed." -ForegroundColor Gray
     Write-Host "Optional modules (comma-separated numbers, 'all', or Enter for default [1,2]):"
@@ -174,31 +214,40 @@ New-Item -ItemType Directory -Path "$Root\data" -Force | Out-Null
 ($selected | ConvertTo-Json) | Set-Content "$Root\data\features.json" -Encoding UTF8
 Write-Host ("Enabled modules: " + (($selected.GetEnumerator() | Where-Object { $_.Value } | ForEach-Object { $_.Key }) -join ", ")) -ForegroundColor Green
 
-# 5. Pull tiny embedding model for local memory (274 MB)
-Step "Installing local memory embeddings (nomic-embed-text)..."
+# 5. Pull tiny embedding model + universal safe default chat model
+Step "Installing local memory embeddings (nomic-embed-text) and universal default model (qwen2.5:0.5b)..."
 if (-not $SkipModelDownload) {
     & ollama pull nomic-embed-text
     Assert-NativeSuccess "Memory model download"
+    & ollama pull qwen2.5:0.5b
+    Assert-NativeSuccess "Default chat model download"
 }
 
-# 6. Create Desktop and Start Menu shortcuts
+# 6. Create Desktop and Start Menu shortcuts (prefers branded BuddyAI.exe if present)
 Step "Creating Desktop and Start Menu shortcuts..."
 if (-not $NoShortcuts) {
 $wsh = New-Object -ComObject WScript.Shell
 $icon = "$Root\assets\buddy.ico"
+$launcherExe = Join-Path $Root "BuddyAI.exe"
+$useExe = Test-Path $launcherExe
 if ($ShortcutDirectory) {
     New-Item -ItemType Directory -Path $ShortcutDirectory -Force | Out-Null
-    $targets = @((Join-Path $ShortcutDirectory "Buddy.lnk"))
+    $targets = @((Join-Path $ShortcutDirectory "Buddy AI.lnk"))
 } else {
     $targets = @(
-        (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Buddy.lnk"),
-        "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Buddy.lnk"
+        (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Buddy AI.lnk"),
+        "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Buddy AI.lnk"
     )
 }
 foreach ($lnkPath in $targets) {
     $sc = $wsh.CreateShortcut($lnkPath)
-    $sc.TargetPath = "$Root\.venv\Scripts\pythonw.exe"
-    $sc.Arguments = "`"$Root\main.py`" --workspace"
+    if ($useExe) {
+        $sc.TargetPath = $launcherExe
+        $sc.Arguments = ""
+    } else {
+        $sc.TargetPath = "$Root\.venv\Scripts\pythonw.exe"
+        $sc.Arguments = "`"$Root\main.py`" --workspace"
+    }
     $sc.WorkingDirectory = $Root
     if (Test-Path $icon) { $sc.IconLocation = $icon }
     $sc.Description = "Buddy AI - Local Desktop Copilot"
@@ -206,11 +255,16 @@ foreach ($lnkPath in $targets) {
 }
 }
 
-# 7. Launch Buddy (first-run popup will detect GPU/VRAM and install the best chat model)
+# 7. Launch Buddy (first-run popup benchmarks PC and recommends the best fast model)
 Step "Launching Buddy..."
 if (-not $NoLaunch) {
-    Start-Process -FilePath "$Root\.venv\Scripts\pythonw.exe" -ArgumentList "`"$Root\main.py`"", "--workspace" -WorkingDirectory $Root
-    Write-Host "`nDone! Buddy is starting. Pick your recommended model in the popup and click OK." -ForegroundColor Green
+    $launcherExe = Join-Path $Root "BuddyAI.exe"
+    if (Test-Path $launcherExe) {
+        Start-Process -FilePath $launcherExe -WorkingDirectory $Root
+    } else {
+        Start-Process -FilePath "$Root\.venv\Scripts\pythonw.exe" -ArgumentList "`"$Root\main.py`"", "--workspace" -WorkingDirectory $Root
+    }
+    Write-Host "`nDone! Buddy is starting. Review your hardware benchmark and recommended model in the popup." -ForegroundColor Green
 } else {
     Write-Host "`nSetup checks completed. Launch was skipped." -ForegroundColor Green
 }

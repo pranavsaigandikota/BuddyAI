@@ -1131,19 +1131,16 @@ INSTANCE_NAME = "BuddyAI-JARVIS"
 
 
 def ensure_ollama() -> None:
-    import subprocess
-    import urllib.request
-
-    from config import LLM
-
     try:
-        urllib.request.urlopen(f"{LLM.host.rstrip('/')}/api/tags", timeout=1).close()
-    except Exception:
-        try:
-            subprocess.Popen(["ollama", "serve"], creationflags=subprocess.CREATE_NO_WINDOW,
-                             env={**os.environ, "OLLAMA_CONTEXT_LENGTH": os.environ.get("OLLAMA_CONTEXT_LENGTH", str(LLM.num_ctx))})
-        except Exception as e:
-            log.warning("could not start Ollama: %s", e)
+        import auto_runtime
+
+        ok, actions = auto_runtime.ensure_ollama_healthy()
+        for act in actions:
+            log.info("self-heal: %s", act)
+        if not ok:
+            log.warning("Ollama did not start automatically; Buddy will retry when needed")
+    except Exception as e:
+        log.warning("could not start Ollama: %s", e)
 
 
 def main() -> int:

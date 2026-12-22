@@ -399,7 +399,16 @@ class ScreenTracker(threading.Thread):
         elif own:
             self._pending = None
 
-        img = self._grab(region="monitor", max_side=480)
+        try:
+            img = self._grab(region="monitor", max_side=480)
+        except Exception as exc:
+            if not getattr(self, "_capture_failed", False):
+                log.warning("screen capture temporarily unavailable (%s); suppressing repeated errors until recovered", exc)
+                self._capture_failed = True
+            return
+        if getattr(self, "_capture_failed", False):
+            log.info("screen capture recovered")
+            self._capture_failed = False
         if img is None:
             return
         self.thumbnail = np.asarray(img.convert("RGB"))
@@ -449,8 +458,15 @@ class ScreenTracker(threading.Thread):
                     "right_half": {"left": L + W // 2, "top": T, "width": W // 2, "height": H},
                     "center": {"left": L + W // 4, "top": T + H // 4, "width": W // 2, "height": H // 2},
                 }[region]
-            shot = sct.grab(box)
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            try:
+                shot = sct.grab(box)
+                img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            except Exception:
+                # BitBlt fails on locked/UAC/protected desktops; try PIL ImageGrab once before giving up.
+                from PIL import ImageGrab
+
+                bbox = (box["left"], box["top"], box["left"] + box["width"], box["top"] + box["height"])
+                img = ImageGrab.grab(bbox=bbox, all_screens=(region == "all")).convert("RGB")
         if max_side and max(img.size) > max_side:
             img.thumbnail((max_side, max_side), Image.BILINEAR)
         return img
@@ -458,8 +474,10 @@ class ScreenTracker(threading.Thread):
     def capture_b64(self, region: str = "active_window", max_side: int = PERCEPTION.screen_capture_max_side) -> str | None:
         try:
             img = self._grab(region, max_side)
-        except Exception:
-            log.exception("screen capture failed")
+        except Exception as exc:
+            if not getattr(self, "_capture_failed", False):
+                log.warning("screen capture failed: %s", exc)
+                self._capture_failed = True
             return None
         return None if img is None else to_b64_jpeg(img, 85)
 

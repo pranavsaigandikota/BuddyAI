@@ -986,6 +986,15 @@ class Jarvis:
         asyncio.create_task(self.memory.run_learner(self.brain.idle))
         asyncio.create_task(self.brain.ambient_loop())
         asyncio.create_task(self.routines.loop())
+        try:
+            import auto_runtime
+
+            auto_runtime.evictor.start()
+            report = await asyncio.to_thread(auto_runtime.verify_and_heal, self.client.host, auto_start=False)
+            if report.get("warnings"):
+                log.warning("runtime health warnings: %s", " | ".join(report["warnings"]))
+        except Exception:
+            log.exception("auto_runtime boot check failed")
         stats = self.memory.stats()
         bus.emit("memory_stats", stats)
         self.ready.set()
@@ -1070,6 +1079,11 @@ class Jarvis:
             self.audio.listener.arm(8.0, by="ptt")
 
     def shutdown(self) -> None:
+        try:
+            import auto_runtime
+            auto_runtime.evictor.stop()
+        except Exception:
+            pass
         try:
             from phone_chat import stop_phone_chat
             stop_phone_chat()

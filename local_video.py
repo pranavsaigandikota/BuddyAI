@@ -200,7 +200,9 @@ def plan(brief):
         },
     }}
     direction = (ROOT / "skills/wan-video/direction.md").read_text(encoding="utf-8")
-    response = get(OLLAMA + "/api/chat", {
+    from ollama_client import post_chat_sync
+
+    response = post_chat_sync(OLLAMA, {
         "model": "llama3.1:8b", "stream": False, "format": schema, "keep_alive": 0,
         "options": {"num_gpu": 0, "temperature": 0.55, "num_predict": 2600},
         "messages": [{"role": "system", "content": direction},

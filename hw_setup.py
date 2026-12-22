@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from config import LLM
 
+DEFAULT_UNIVERSAL_MODEL = "qwen2.5:0.5b"
 MIN_VRAM_GB = 2.0
 MIN_RAM_GB = 8.0
 
@@ -57,16 +58,78 @@ class ModelRecommendation:
     reason: str
     note: str = ""
     profile_tier: str = "Standard"  # Lite | Standard | Full
+    num_ctx: int = 4096
+    default_model: str = DEFAULT_UNIVERSAL_MODEL
 
 
-# Tiers ordered from top (16 GB+ VRAM) down to minimum (2 GB VRAM) and CPU fallback.
+# Tiers ordered from smallest universal default up to top tier (16 GB+ VRAM).
 MODEL_CATALOG: list[tuple[str, str]] = [
-    ("qwen3-vl:8b-instruct", "Top tier · 16 GB+ VRAM (vision + fast chat, ~6.2 GB)"),
-    ("qwen2.5vl:3b", "Mid-range · 4–6 GB VRAM (vision + chat, ~3.2 GB)"),
-    ("qwen3:4b", "Compact · 4–6 GB VRAM (fast text + reasoning, ~2.6 GB)"),
-    ("qwen2.5:1.5b", "Minimum GPU · 2–3 GB VRAM (lightweight chat, ~1.0 GB)"),
-    ("qwen2.5:0.5b", "Ultra-light · <2 GB VRAM / low RAM (~0.4 GB)"),
+    ("qwen2.5:0.5b", "Universal default · runs on any PC (~0.4 GB, fastest baseline)"),
+    ("qwen2.5:1.5b", "Ultra-fast · 2–3 GB VRAM or 8 GB+ RAM (~1.0 GB, great speed)"),
+    ("qwen2.5:3b", "Fast & smart · 4–6 GB VRAM (~1.9 GB, realtime chat + PC tools in VRAM)"),
+    ("qwen3:4b", "Thinking · 4–6 GB VRAM (~2.6 GB, deeper reasoning on demand)"),
+    ("qwen2.5vl:3b", "Vision + chat · 6+ GB VRAM (~3.2 GB, sees screen + tools)"),
+    ("qwen3-vl:8b-instruct", "Top tier · 10–16 GB+ VRAM (~6.2 GB, vision + fast chat)"),
 ]
+
+# Approximate VRAM required (weights + small KV cache) so Buddy warns before spilling into RAM.
+MODEL_VRAM_EST_GB: dict[str, float] = {
+    "qwen2.5:0.5b": 0.7,
+    "qwen2.5:1.5b": 1.4,
+    "qwen3:1.7b": 1.9,
+    "qwen2.5-coder:1.5b": 1.4,
+    "qwen2.5:3b": 2.6,
+    "qwen2.5-coder:3b": 2.6,
+    "qwen3:4b": 3.4,
+    "qwen2.5vl:3b": 4.2,
+    "qwen2.5-coder:7b": 5.8,
+    "qwen3:8b": 6.2,
+    "llama3.1": 5.8,
+    "llama3.1:8b": 5.8,
+    "llama3.1:latest": 5.8,
+    "qwen3-vl:8b-instruct": 7.2,
+    "qwen2.5-coder:14b": 10.5,
+    "qwen3:14b": 10.5,
+    "gpt-oss:20b": 14.0,
+    "qwen3-coder:30b": 19.0,
+}
+
+
+def estimated_model_vram_gb(model_name: str) -> float:
+    low = (model_name or "").strip().lower()
+    if low in MODEL_VRAM_EST_GB:
+        return MODEL_VRAM_EST_GB[low]
+    bare = low.removesuffix(":latest")
+    if bare in MODEL_VRAM_EST_GB:
+        return MODEL_VRAM_EST_GB[bare]
+    for key, val in MODEL_VRAM_EST_GB.items():
+        if low.startswith(key):
+            return val
+    # Rough fallback from parameter count tag (e.g. ":8b", ":3b")
+    import re
+    m = re.search(r"(\d+(?:\.\d+)?)b\b", low)
+    if m:
+        return round(float(m.group(1)) * 0.8 + 0.7, 1)
+    return 2.0
+
+
+def recommended_num_ctx(specs: HardwareSpecs) -> int:
+    """Pick a VRAM-safe context window so Ollama keeps the model in GPU memory."""
+    vram = specs.vram_gb
+    if vram >= 15.0:
+        return 12288
+    if vram >= 6.0:
+        return 8192
+    if vram >= MIN_VRAM_GB:
+        return 4096
+    return 2048
+
+
+def model_fits_vram(model_name: str, specs: HardwareSpecs) -> bool:
+    if specs.vram_gb < MIN_VRAM_GB:
+        return False
+    # Leave ~0.5 GB headroom for Windows desktop / display compositing.
+    return estimated_model_vram_gb(model_name) <= max(0.0, specs.vram_gb - 0.3)
 
 
 def _no_window() -> int:
@@ -173,9 +236,10 @@ def detect_specs() -> HardwareSpecs:
 
 
 def recommend_model(specs: HardwareSpecs) -> ModelRecommendation:
-    """Pick the best local Ollama model that runs comfortably on the detected PC."""
+    """Pick the best fast local Ollama model that fits comfortably in VRAM (thinking models run on demand)."""
     vram = specs.vram_gb
     ram = specs.ram_gb
+    ctx = recommended_num_ctx(specs)
 
     if vram >= 15.0:
         return ModelRecommendation(
@@ -183,8 +247,9 @@ def recommend_model(specs: HardwareSpecs) -> ModelRecommendation:
             chat_model="qwen3-vl:8b-instruct",
             reasoning_model="gpt-oss:20b",
             coding_model="qwen3-coder:30b",
-            reason=f"{specs.gpu_name} ({vram:.0f} GB VRAM) can run the full top-tier vision chat model comfortably with room for specialist routing.",
+            reason=f"{specs.gpu_name} ({vram:.0f} GB VRAM) can run the full top-tier vision chat model comfortably in VRAM with room for specialist thinking models.",
             profile_tier="Full",
+            num_ctx=ctx,
         )
     if vram >= 11.0:
         return ModelRecommendation(
@@ -192,26 +257,30 @@ def recommend_model(specs: HardwareSpecs) -> ModelRecommendation:
             chat_model="qwen3-vl:8b-instruct",
             reasoning_model="qwen3:14b",
             coding_model="qwen2.5-coder:14b",
-            reason=f"{specs.gpu_name} ({vram:.0f} GB VRAM) runs the 8B vision chat model smoothly with headroom for 14B specialists.",
+            reason=f"{specs.gpu_name} ({vram:.0f} GB VRAM) runs the 8B vision chat model fast in VRAM with headroom for 14B thinking models on demand.",
             profile_tier="Full",
+            num_ctx=ctx,
         )
-    if vram >= 7.5:
+    if vram >= 6.0:
         return ModelRecommendation(
-            tier="Standard (8 GB VRAM)",
-            chat_model="qwen3-vl:8b-instruct",
+            tier="Mid-range (6–10 GB VRAM)",
+            chat_model="qwen2.5vl:3b",
             reasoning_model="qwen3:8b",
             coding_model="qwen2.5-coder:7b",
-            reason=f"{specs.gpu_name} ({vram:.0f} GB VRAM) fits the 8B vision chat model comfortably in GPU memory.",
+            reason=f"{specs.gpu_name} ({vram:.1f} GB VRAM) runs the 3B vision chat model rapidly inside VRAM; 8B thinking loads only when needed.",
             profile_tier="Standard",
+            num_ctx=ctx,
         )
-    if vram >= 3.8:
+    if vram >= 3.5:
         return ModelRecommendation(
-            tier="Compact (4–6 GB VRAM)",
-            chat_model="qwen2.5vl:3b",
+            tier="Compact GPU (4–6 GB VRAM)",
+            chat_model="qwen2.5:3b",
             reasoning_model="qwen3:4b",
             coding_model="qwen2.5-coder:3b",
-            reason=f"{specs.gpu_name} ({vram:.1f} GB VRAM) runs a 3B vision model smoothly without spilling out of VRAM.",
+            reason=f"{specs.gpu_name} ({vram:.1f} GB VRAM) runs qwen2.5:3b (~1.9 GB) fast and fully inside VRAM for realtime chat and computer-use tools.",
+            note="Bigger 8B models exceed 4 GB VRAM and spill into system RAM. Thinking model (qwen3:4b) is only loaded when deeper reasoning is requested.",
             profile_tier="Standard",
+            num_ctx=ctx,
         )
     if vram >= MIN_VRAM_GB:
         return ModelRecommendation(
@@ -219,27 +288,29 @@ def recommend_model(specs: HardwareSpecs) -> ModelRecommendation:
             chat_model="qwen2.5:1.5b",
             reasoning_model="qwen3:1.7b",
             coding_model="qwen2.5-coder:1.5b",
-            reason=f"{specs.gpu_name} ({vram:.1f} GB VRAM) meets the 2 GB VRAM minimum; 1.5B keeps responses fast and stays inside VRAM.",
+            reason=f"{specs.gpu_name} ({vram:.1f} GB VRAM) stays fast and fully in VRAM with qwen2.5:1.5b (~1.0 GB).",
             profile_tier="Lite",
+            num_ctx=ctx,
         )
     if ram >= MIN_RAM_GB:
         return ModelRecommendation(
             tier="CPU fallback (8 GB+ RAM)",
             chat_model="qwen2.5:1.5b",
-            reasoning_model="qwen2.5:1.5b",
+            reasoning_model="qwen2.5:3b",
             coding_model="qwen2.5-coder:1.5b",
-            reason=f"Less than 2 GB VRAM detected, but {ram:.0f} GB system RAM can run a lightweight 1.5B model on CPU.",
-            note="For best speed, a GPU with at least 2 GB VRAM is recommended.",
+            reason=f"Less than 2 GB VRAM detected, so Buddy recommends lightweight qwen2.5:1.5b for responsive CPU chat (default floor is qwen2.5:0.5b).",
+            note="For faster responses, choose qwen2.5:0.5b or a PC with a 4 GB+ GPU.",
             profile_tier="Lite",
+            num_ctx=ctx,
         )
     return ModelRecommendation(
-        tier="Below minimum specs",
-        chat_model="qwen2.5:0.5b",
-        reasoning_model="qwen2.5:0.5b",
-        coding_model="qwen2.5:0.5b",
-        reason=f"Detected {vram:.1f} GB VRAM and {ram:.1f} GB RAM (minimum is 2 GB VRAM or 8 GB RAM).",
-        note="Buddy will use the smallest 0.5B model so it can still run.",
+        tier="Universal minimum (<2 GB VRAM / low RAM)",
+        chat_model=DEFAULT_UNIVERSAL_MODEL,
+        reasoning_model=DEFAULT_UNIVERSAL_MODEL,
+        coding_model=DEFAULT_UNIVERSAL_MODEL,
+        reason=f"Detected {vram:.1f} GB VRAM and {ram:.1f} GB RAM. Using the universal {DEFAULT_UNIVERSAL_MODEL} model (~0.4 GB) so every PC can run Buddy smoothly.",
         profile_tier="Lite",
+        num_ctx=ctx,
     )
 
 
@@ -265,7 +336,7 @@ def run_install_benchmark(model_name: str | None = None, *, save: bool = True) -
             "model": target_model,
             "messages": [{"role": "user", "content": "Reply with exactly five short words."}],
             "stream": False,
-            "options": {"num_predict": 24, "temperature": 0.0},
+            "options": {"num_predict": 24, "temperature": 0.0, "num_ctx": rec.num_ctx},
         }).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
         t0 = time.perf_counter()
@@ -301,6 +372,11 @@ def run_install_benchmark(model_name: str | None = None, *, save: bool = True) -
         "mode": mode,
         "measured_tier": measured_tier,
         "recommended_profile_tier": rec.profile_tier,
+        "recommended_model": rec.chat_model,
+        "recommended_reasoning_model": rec.reasoning_model,
+        "recommended_coding_model": rec.coding_model,
+        "recommended_num_ctx": rec.num_ctx,
+        "default_model": DEFAULT_UNIVERSAL_MODEL,
         "model_tested": target_model,
         "tokens_per_sec": tokens_per_sec,
         "ttft_ms": round(ttft_ms, 1),

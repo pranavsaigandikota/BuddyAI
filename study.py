@@ -83,17 +83,17 @@ def delete_deck(deck_id: str) -> None:
 
 # ------------------------------------------------------------------ model helpers
 def _ollama_chat(body: dict, timeout: int = 300) -> dict:
-    req = urllib.request.Request(f"{LLM.host.rstrip('/')}/api/chat", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read()).get("message") or {}
+    from ollama_client import post_chat_sync
+
+    return post_chat_sync(LLM.host, body, timeout=timeout).get("message") or {}
 
 
-def _chat(system: str, user: str, fmt: dict | str | None = None, ctx: int = pc_tools.RESEARCH_CTX, max_tokens: int = 4000) -> str:
-    pc_tools.enforce_vram_budget(LLM.model)
+def _chat(system: str, user: str, fmt: dict | str | None = None, ctx: int | None = None, max_tokens: int = 4000) -> str:
+    model = pc_tools.chat_model()
+    pc_tools.enforce_vram_budget(model)
     body: dict = {
-        "model": LLM.model, "stream": False,
-        "options": {"temperature": 0.2 if fmt else 0.4, "num_ctx": ctx, "num_predict": max_tokens},
+        "model": model, "stream": False,
+        "options": {"temperature": 0.2 if fmt else 0.4, "num_ctx": ctx or pc_tools.effective_ctx(), "num_predict": max_tokens},
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
     }
     if fmt:
@@ -557,9 +557,10 @@ def tutor_chat(deck_id: str, user_text: str, current_question: dict | None = Non
     tools = pc_tools.all_tools() + TUTOR_TOOLS
     reply, quiz, gathered = "", None, ""
     for round_no in range(10):
-        pc_tools.enforce_vram_budget(LLM.model)
-        body = {"model": LLM.model, "stream": False, "messages": msgs,
-                "options": {"temperature": 0.4, "num_ctx": pc_tools.DEFAULT_CTX}}
+        model = pc_tools.chat_model()
+        pc_tools.enforce_vram_budget(model)
+        body = {"model": model, "stream": False, "messages": msgs,
+                "options": {"temperature": 0.4, "num_ctx": pc_tools.effective_ctx()}}
         if round_no < 9:
             body["tools"] = tools
         msg = _ollama_chat(body)
