@@ -1,7 +1,7 @@
 @echo off
 title Buddy AI Installer
 echo.
-echo   Buddy AI — One-Click Windows Setup
+echo   Buddy AI - One-Click Windows Setup
 echo   ===================================
 echo   This will install Ollama, Python 3.11, Buddy's dependencies,
 echo   create a Desktop shortcut, and launch Buddy.
