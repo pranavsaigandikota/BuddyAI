@@ -1,4 +1,4 @@
-# BuddyAI · JARVIS
+# BuddyAI
 
 **BuddyAI is a free, open-source AI assistant for Windows.** Ask it to explain what’s on your screen, research a question, organize notes for studying, or help with files. Talk to it or type. Everyday AI features can run on your PC with Ollama and require no BuddyAI subscription. Optional online providers may require an account or charge for usage.
 
