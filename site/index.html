@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BuddyAI | Free Local AI Assistant for Windows</title>
+  <meta name="description" content="BuddyAI is a free, open-source AI assistant for Windows. Get help with your screen, research, study notes, files, and voice using local AI.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="BuddyAI">
+  <meta property="og:title" content="BuddyAI | Free Local AI Assistant for Windows">
+  <meta property="og:description" content="BuddyAI is a free, open-source AI assistant for Windows. Get help with your screen, research, study notes, files, and voice using local AI.">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="BuddyAI | Free Local AI Assistant for Windows">
+  <meta name="twitter:description" content="BuddyAI is a free, open-source AI assistant for Windows. Get help with your screen, research, study notes, files, and voice using local AI.">
+  <link rel="icon" href="./buddy.ico">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "BuddyAI",
+  "description": "BuddyAI is a free, open-source AI assistant for Windows. Get help with your screen, research, study notes, files, and voice using local AI.",
+  "operatingSystem": "Windows",
+  "applicationCategory": "UtilitiesApplication",
+  "isAccessibleForFree": true,
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  }
+}
+  </script>
+  <style>
+    :root {
+      --bg: #000000;
+      --surface: #111113;
+      --surface-2: #18181b;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f5f5f7;
+      --muted: #86868b;
+      --accent: #2997ff;
+      --accent-hover: #47a7ff;
+      --green: #30d158;
+      --radius: 22px;
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; background: var(--bg); color: var(--text); font-family: var(--font); -webkit-font-smoothing: antialiased; }
+    body { background: radial-gradient(ellipse 80% 50% at 50% -10%, rgba(41, 151, 255, 0.14), transparent 65%), var(--bg); line-height: 1.5; }
+
+    /* Nav */
+    nav {
+      position: sticky; top: 0; z-index: 50;
+      backdrop-filter: saturate(180%) blur(20px);
+      -webkit-backdrop-filter: saturate(180%) blur(20px);
+      background: rgba(0, 0, 0, 0.72);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 1080px; margin: 0 auto; padding: 0 24px; height: 56px;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 17px; letter-spacing: -0.02em; color: var(--text); text-decoration: none; }
+    .nav-links { display: flex; align-items: center; gap: 28px; }
+    .nav-links a { color: var(--muted); text-decoration: none; font-size: 13px; transition: color 0.18s; }
+    .nav-links a:hover { color: var(--text); }
+    .nav-cta {
+      background: var(--accent); color: #fff !important; padding: 6px 14px; border-radius: 980px;
+      font-weight: 500; font-size: 13px; transition: background 0.18s, transform 0.15s;
+    }
+    .nav-cta:hover { background: var(--accent-hover); transform: translateY(-1px); }
+
+    /* Layout */
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+    /* Hero */
+    .hero { text-align: center; padding: 88px 0 64px; }
+    .mascot-wrap { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 24px; }
+    .mascot {
+      width: 72px; height: 72px;
+      filter: drop-shadow(0 12px 32px rgba(41, 151, 255, 0.35));
+      animation: float 4s ease-in-out infinite;
+    }
+    @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: 12px; font-weight: 500; color: var(--muted);
+      background: rgba(255,255,255,0.05); border: 1px solid var(--border);
+      padding: 5px 12px; border-radius: 980px; margin-bottom: 20px;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+
+    h1 {
+      font-size: clamp(40px, 6.5vw, 68px); font-weight: 700;
+      letter-spacing: -0.035em; line-height: 1.06; margin-bottom: 20px;
+      background: linear-gradient(180deg, #ffffff 0%, #a1a1a6 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .sub {
+      max-width: 620px; margin: 0 auto 36px;
+      font-size: clamp(17px, 2vw, 20px); color: var(--muted); font-weight: 400; letter-spacing: -0.01em;
+    }
+
+    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; margin-bottom: 18px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 10px;
+      padding: 14px 26px; border-radius: 980px; font-size: 16px; font-weight: 500;
+      text-decoration: none; transition: transform 0.16s, background 0.16s, border-color 0.16s;
+      cursor: pointer; border: 1px solid transparent;
+    }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); transform: translateY(-1px); }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border-strong); }
+    .btn-secondary:hover { background: #222226; transform: translateY(-1px); }
+    .btn small { font-size: 12px; opacity: 0.78; font-weight: 400; }
+
+    .alt-links { font-size: 13px; color: var(--muted); }
+    .alt-links a { color: var(--accent); text-decoration: none; }
+    .alt-links a:hover { text-decoration: underline; }
+
+    /* Section headings */
+    section { padding: 72px 0; }
+    .sec-head { text-align: center; max-width: 640px; margin: 0 auto 48px; }
+    .sec-head h2 { font-size: clamp(28px, 4vw, 42px); font-weight: 700; letter-spacing: -0.03em; margin-bottom: 12px; }
+    .sec-head p { color: var(--muted); font-size: 17px; }
+
+    /* Bento Grid */
+    .bento { display: grid; grid-template-columns: repeat(12, 1fr); gap: 18px; }
+    .card {
+      background: linear-gradient(180deg, rgba(255,255,255,0.035), rgba(255,255,255,0.015));
+      border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 32px; transition: border-color 0.2s, transform 0.2s;
+    }
+    .card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+    .span-7 { grid-column: span 7; }
+    .span-5 { grid-column: span 5; }
+    .span-6 { grid-column: span 6; }
+    .card-tag { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); margin-bottom: 10px; }
+    .card h3 { font-size: 23px; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 10px; }
+    .card p { color: var(--muted); font-size: 15px; line-height: 1.55; }
+
+    .stat-row { display: flex; gap: 28px; margin-top: 22px; flex-wrap: wrap; }
+    .stat strong { display: block; font-size: 28px; font-weight: 700; letter-spacing: -0.03em; color: var(--text); }
+    .stat span { font-size: 12px; color: var(--muted); }
+
+    /* Specs table */
+    .specs-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .spec-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 28px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .spec-card.featured { border-color: rgba(41, 151, 255, 0.45); background: linear-gradient(180deg, rgba(41,151,255,0.08), var(--surface)); }
+    .spec-tier { font-size: 13px; font-weight: 600; color: var(--accent); }
+    .spec-card h3 { font-size: 24px; letter-spacing: -0.02em; }
+    .spec-model { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--text); background: rgba(255,255,255,0.06); padding: 6px 10px; border-radius: 8px; width: fit-content; }
+    .spec-card p { font-size: 14px; color: var(--muted); }
+
+    /* Steps */
+    .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .step { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 28px; }
+    .step-num {
+      width: 32px; height: 32px; border-radius: 50%; background: rgba(41,151,255,0.16); color: var(--accent);
+      display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px; margin-bottom: 14px;
+    }
+    .step h3 { font-size: 18px; margin-bottom: 8px; letter-spacing: -0.015em; }
+    .step p { font-size: 14px; color: var(--muted); }
+
+    /* Safety */
+    .safety { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: stretch; }
+    .dialog {
+      background: #1c1c1e; border: 1px solid var(--border-strong); border-radius: 16px; padding: 24px;
+      box-shadow: 0 30px 80px rgba(0,0,0,0.6); max-width: 380px; margin: 0 auto;
+    }
+    .dialog-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+    .dialog-body { font-size: 14px; color: var(--muted); margin-bottom: 18px; }
+    .dialog-body code { display: block; margin-top: 8px; color: var(--text); font-size: 13px; background: rgba(255,255,255,0.06); padding: 8px 10px; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .dialog-btns { display: flex; flex-direction: column; gap: 8px; }
+    .dbtn { text-align: center; font-size: 13px; font-weight: 500; padding: 8px; border-radius: 8px; background: rgba(255,255,255,0.08); }
+    .dbtn.primary { background: var(--accent); }
+    .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-top: 22px; padding-top: 22px; border-top: 1px solid var(--border); }
+    .toggle-row strong { font-size: 15px; display: block; }
+    .toggle-row span { font-size: 13px; color: var(--muted); }
+    .toggle { flex: none; width: 46px; height: 28px; border-radius: 14px; background: rgba(255,255,255,0.16); position: relative; cursor: pointer; transition: background 0.2s; border: 0; }
+    .toggle::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; transition: transform 0.2s; }
+    .toggle.on { background: var(--green); }
+    .toggle.on::after { transform: translateX(18px); }
+    .checks { list-style: none; margin-top: 18px; display: grid; gap: 10px; }
+    .checks li { font-size: 15px; color: var(--muted); padding-left: 26px; position: relative; }
+    .checks li::before { content: "✓"; position: absolute; left: 0; color: var(--green); font-weight: 700; }
+
+    /* Tool catalog */
+    .catalog { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+    .tool { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 20px; display: flex; flex-direction: column; gap: 6px; }
+    .tool h3 { font-size: 16px; letter-spacing: -0.01em; }
+    .tool p { font-size: 13px; color: var(--muted); flex: 1; }
+    .add-btn { margin-top: 10px; align-self: flex-start; font: inherit; font-size: 13px; font-weight: 500; color: #fff; background: rgba(255,255,255,0.1); border: 0; border-radius: 980px; padding: 5px 16px; cursor: pointer; transition: background 0.18s; }
+    .add-btn:hover { background: var(--accent); }
+    .add-btn.added { background: transparent; color: var(--green); padding-left: 0; cursor: default; }
+
+    footer {
+      border-top: 1px solid var(--border); padding: 36px 0 48px;
+      text-align: center; color: var(--muted); font-size: 13px;
+    }
+    footer a { color: var(--muted); text-decoration: none; margin: 0 10px; }
+    footer a:hover { color: var(--text); }
+
+    @media (max-width: 820px) {
+      .span-7, .span-5, .span-6 { grid-column: span 12; }
+      .specs-grid, .steps, .safety { grid-template-columns: 1fr; }
+      .catalog { grid-template-columns: repeat(2, 1fr); }
+      .nav-links a:not(.nav-cta) { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <nav>
+    <div class="nav-inner">
+      <a href="#" class="brand">
+        <svg width="24" height="24" viewBox="0 0 120 120" aria-hidden="true">
+          <rect x="14" y="14" width="92" height="92" rx="34" fill="#2997ff" />
+          <rect x="43" y="46" width="8" height="26" rx="4" fill="#0a0a0a" />
+          <rect x="69" y="46" width="8" height="26" rx="4" fill="#0a0a0a" />
+        </svg>
+        Buddy AI
+      </a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#safety">Safety</a>
+        <a href="#tools">Tools</a>
+        <a href="#specs">Specs</a>
+        <a href="#install">How to Install</a>
+        <a href="#install" class="nav-cta">Get started</a>
+      </div>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <section class="hero" id="download">
+      <div class="mascot-wrap">
+        <svg class="mascot" viewBox="0 0 120 120" aria-hidden="true">
+          <rect x="12" y="12" width="96" height="96" rx="36" fill="#2997ff" />
+          <rect x="43" y="45" width="8" height="28" rx="4" fill="#0a0a0a" />
+          <rect x="69" y="45" width="8" height="28" rx="4" fill="#0a0a0a" />
+        </svg>
+      </div>
+      <div>
+        <span class="eyebrow"><span class="dot"></span>Free and open source · Built for Windows</span>
+      </div>
+      <h1>Free AI help for<br />your Windows PC.</h1>
+      <p class="sub">Ask BuddyAI to explain what’s on your screen, research a question, or help you study. Talk or type, and run everyday AI directly on your PC with no BuddyAI subscription.</p>
+
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/pranavsaigandikota/BuddyAI#readme"><span>View setup guide</span></a>
+        <a class="btn btn-secondary" href="#features"><span>Explore features</span></a>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="sec-head">
+        <h2>What you can do with BuddyAI</h2>
+        <p>Start with a question in your own words.</p>
+      </div>
+      <div class="bento">
+        <div class="card span-7">
+          <div class="card-tag">Smart Hardware Setup</div>
+          <h3>Find a model for your PC.</h3>
+          <p>
+            On first launch, Buddy inspects your GPU, VRAM, and RAM, recommends a local model based on the hardware it detects.
+          </p>
+        </div>
+        <div class="card span-5">
+          <div class="card-tag">Memory Efficient</div>
+          <h3>See what Buddy is using.</h3>
+          <p>
+            Check live memory use in the app, pause Buddy, or let it switch to a smaller model when resources run low.
+          </p>
+          <div class="stat-row">
+            <div class="stat"><strong>Live</strong><span>Resource monitor</span></div>
+            <div class="stat"><strong>Local</strong><span>Core inference</span></div>
+          </div>
+        </div>
+        <div class="card span-6">
+          <div class="card-tag">Study &amp; Exam Prep</div>
+          <h3>Turn notes into study sessions.</h3>
+          <p>
+            Give Buddy an exam name or your notes. It researches the official outline, writes complete
+            study notes with tips and traps, pulls real practice questions from the web, quizzes you,
+            and tracks quiz results.
+          </p>
+        </div>
+        <div class="card span-6">
+          <div class="card-tag">Deep Research &amp; MCP</div>
+          <h3>Research a question or work with files.</h3>
+          <p>
+            Use Deep Research to follow a question across websites and local documents. Ask Buddy to read a PDF or propose a file change you can review.
+          </p>
+        </div>
+        <div class="card span-6"><div class="card-tag">Voice settings</div><h3>Choose your voice and wake phrase.</h3><p>Drop an audio clip to import a voice on supported NVIDIA hardware, or select a built-in voice. Set your own wake word or phrase. Imported clips stay on your device. You can also customize keyboard shortcuts and request capture exclusion on supported Windows setups.</p></div>
+        <div class="card span-6"><div class="card-tag">Browser agents and video</div><h3>Research ideas and review creative work.</h3><p>Browser agents divide research and combine their findings. For new video requests, Buddy suggests a plan based on your screen and waits for approval before rendering.</p></div>
+      </div>
+    </section>
+
+    <section id="safety">
+      <div class="sec-head">
+        <h2>You stay in control.</h2>
+        <p>Workspace file changes, terminal commands, and connected MCP tools require approval.</p>
+      </div>
+      <div class="safety">
+        <div class="card">
+          <div class="dialog">
+            <div class="dialog-title">Allow this action?</div>
+            <div class="dialog-body">JARVIS wants to:<code>Delete C:\Users\you\Desktop\old-notes</code></div>
+            <div class="dialog-btns">
+              <div class="dbtn primary">Allow once</div>
+              <div class="dbtn">Deny</div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-tag">Ask first</div>
+          <h3>Review Workspace actions.</h3>
+          <ul class="checks">
+            <li>Deleting files or folders</li>
+            <li>Moving files</li>
+            <li>Overwriting a file that already exists</li>
+            <li>Running terminal commands</li>
+          </ul>
+          <div class="toggle-row">
+            <div><strong>Autopilot</strong><span id="pilot-sub">Paused while scoped permissions and undo are in development.</span></div>
+            <button class="toggle" id="pilot" aria-label="Autopilot paused" disabled></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tools">
+      <div class="sec-head">
+        <h2>Technical details and integrations</h2>
+        <p>Connect optional MCP tools for files, web access, Git, and GitHub. Some connectors need their own credentials or runtimes.</p>
+      </div>
+      <p>For developers, BuddyAI combines local Ollama inference, retrieval over SQLite and embeddings, and an asynchronous browser-agent scheduler. Agents can research in parallel and hand findings to writers and reviewers.</p>
+      <p>Website builders can run a 24-point frontend checklist, static backend checks, and track review comments across iterations. See the <a href="https://github.com/pranavsaigandikota/BuddyAI#architecture">architecture and benchmark notes</a>.</p>
+      <div class="catalog">
+        <div class="tool"><h3>Files</h3><p>Read and edit files in one folder you choose.</p></div>
+        <div class="tool"><h3>Browser</h3><p>Open pages, click, type and fill forms in a real browser.</p></div>
+        <div class="tool"><h3>Memory</h3><p>Remembers facts about you and your projects across chats.</p></div>
+        <div class="tool"><h3>Web fetch</h3><p>Fetches readable text from supported web pages.</p></div>
+        <div class="tool"><h3>Time</h3><p>Current time and time-zone conversions.</p></div>
+        <div class="tool"><h3>Step-by-step thinking</h3><p>Helps smaller models plan hard problems.</p></div>
+        <div class="tool"><h3>Git</h3><p>Reads history, diffs and branches of a repository.</p></div>
+        <div class="tool"><h3>GitHub</h3><p>Issues, pull requests and code on GitHub.</p></div>
+      </div>
+    </section>
+
+    <section id="specs">
+      <div class="sec-head">
+        <h2>Plan for your hardware.</h2>
+        <p>These are model and hardware guidelines. Available features depend on the workstation.</p>
+      </div>
+      <div class="specs-grid">
+        <div class="spec-card">
+          <div class="spec-tier">Minimum</div>
+          <h3>2 GB VRAM</h3>
+          <div class="spec-model">qwen2.5:1.5b</div>
+          <p>Fast everyday chat and Q&amp;A on older GPUs or 8 GB RAM laptops (CPU fallback supported).</p>
+        </div>
+        <div class="spec-card">
+          <div class="spec-tier">Standard</div>
+          <h3>4–8 GB VRAM</h3>
+          <div class="spec-model">qwen2.5vl:3b / qwen3-vl:8b</div>
+          <p>Vision + chat, Study mode, and local file tools with smooth responsiveness.</p>
+        </div>
+        <div class="spec-card featured">
+          <div class="spec-tier">Top Tier</div>
+          <h3>16 GB+ VRAM</h3>
+          <div class="spec-model">qwen3-vl:8b-instruct</div>
+          <p>Full vision chat plus on-demand specialist routing to 20B reasoning and 30B coding models.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="install">
+      <div class="sec-head">
+        <h2>Set up Buddy on Windows.</h2>
+        <p>Follow the <a href="https://github.com/pranavsaigandikota/BuddyAI#run-locally">Windows setup guide</a> to install from source. The app is free. Optional cloud providers and integrations may have their own pricing. The standalone installer is still awaiting public release checks.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <p>BuddyAI · Free local AI assistant for Windows · <a href="https://github.com/pranavsaigandikota/BuddyAI">Source code</a></p>
+    </div>
+  </footer>
+
+
+</body>
+</html>

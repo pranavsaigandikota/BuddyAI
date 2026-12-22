@@ -487,7 +487,15 @@ class ComputerAgent:
         time.sleep(AGENT.glide_ms / 1000 + 0.05)
 
     def _execute(self, a: dict, mon: Monitor) -> str:
+        from safety_gate import Provenance, gate
         kind = a["action"]
+        if kind != "wait":
+            allowed, reason, _ = gate.authorize_sync(
+                f"desktop_{kind}", a, user_text=self.goal or "desktop_task",
+                provenance=Provenance.TRUSTED_USER, source="desktop_agent"
+            )
+            if not allowed:
+                return f"blocked: {reason}"
         if kind == "type" and re.match(
             r"\s*(?:hey[\s,]+jarvis|(?:please\s+)?take control of (?:my|the|your|the user.s) screen)\b",
             a.get("text") or "", re.I,

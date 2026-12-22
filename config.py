@@ -8,6 +8,7 @@ Runtime toggles that the HUD changes (mic, camera, ...) persist separately in
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -46,7 +47,7 @@ class LLMConfig:
     fallback_models: tuple[str, ...] = ()
     embed_model: str = _env("EMBED_MODEL", "nomic-embed-text")
     keep_alive: int = -1  # never unload
-    num_ctx: int = _env("NUM_CTX", 8192)
+    num_ctx: int = _env("NUM_CTX", 12288)  # every request uses this: a different num_ctx makes Ollama reload the model
     # Server-side flags; these must be set in the environment of `ollama serve`
     # (run scripts/setup_ollama.ps1 once). Listed here for documentation/diagnostics.
     server_env: dict = field(default_factory=lambda: {
@@ -142,6 +143,7 @@ class AudioConfig:
     stt_model: str = _env("STT_MODEL", "distil-large-v3")
     stt_device: str = "cuda"
     stt_compute_type: str = "int8_float16"
+    stt_cpu_model: str = _env("STT_CPU_MODEL", "base.en")   # used when the GPU can't spare VRAM for Whisper
     stt_language: str = "en"
 
 
@@ -150,6 +152,7 @@ class VoiceConfig:
     engine: str = _env("TTS_ENGINE", "f5")    # "f5" | "sapi"
     voice: str = _env("VOICE", "butcher")      # default for settings.voice; assets/voices/<voice>.wav + .txt
     f5_model: str = "F5TTS_v1_Base"
+    piper_voice: str = _env("PIPER_VOICE", "en_GB-alan-medium")   # light CPU voice for PCs without a strong GPU
     nfe_step: int = _env("TTS_NFE", 16)       # 16 = fast, 32 = best quality
     cfg_strength: float = 2.0
     speed: float = 1.0
@@ -160,6 +163,10 @@ class VoiceConfig:
         return sorted(p.stem for p in (ASSETS_DIR / "voices").glob("*.wav") if p.with_suffix(".txt").exists())
 
     def ref_wav(self, name: str) -> Path:
+        if re.fullmatch(r"imported-[a-f0-9]{12}", name):
+            imported = DATA_DIR / "voice_clips" / name / "reference.wav"
+            if imported.is_file():
+                return imported
         custom = ASSETS_DIR / "voice_ref.wav"
         if custom.exists():
             return custom

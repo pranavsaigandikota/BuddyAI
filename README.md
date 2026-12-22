@@ -1,17 +1,57 @@
 # BuddyAI · JARVIS
 
-**A local multimodal AI copilot for Windows.** BuddyAI listens for a wake phrase, answers questions about the active screen or webcam, remembers user preferences, and runs browser, desktop, and media workflows. The project combines real-time audio, local model serving, tool execution, and human review in one desktop app. Core inference runs on the workstation. Browser research, remote phone access, and optional service integrations use the network.
+**BuddyAI is a free, open-source AI assistant for Windows.** Ask it to explain what’s on your screen, research a question, organize notes for studying, or help with files. Talk to it or type. Everyday AI features can run on your PC with Ollama and require no BuddyAI subscription. Optional online providers may require an account or charge for usage.
 
-[What it does](#what-it-does) · [Architecture](#architecture) · [Performance](#performance) · [Run locally](#run-locally) · [Validation](#validation) · [Resume bullets](#resume-bullets)
+[Get started](#run-locally) · [What it does](#what-it-does) · [Privacy and control](#privacy-and-control) · [Architecture](#architecture) · [Performance](#performance) · [Validation](#validation)
+
+## Try it with a real task
+
+- **Understand your screen.** “Explain this error in plain English and tell me what to try first.”
+- **Get help researching.** “Compare three options and give me the tradeoffs.” Browser agents can split the research and combine findings.
+- **Study from your notes.** Turn supported documents into study notes and quizzes.
+- **Make it yours.** Set your wake phrase, keyboard shortcuts, and speaking voice. Compatible NVIDIA systems can import a reference clip locally for voice cloning.
+- **Create a video.** Ask for a short clip, review Buddy’s idea and suggest edits, then approve a render if it matches what you want.
+
+## Privacy and control
+
+Local models handle chat, speech, and screen analysis on supported hardware. Browser research contacts websites. Phone access and optional cloud models need separate setup. Workspace file changes, shell commands, and connected MCP tools require approval. Verified Workspace file edits can be undone when the document has stayed unchanged since the edit. Capture exclusion is a setting for supported windows and recording software.
+
+## Engineering updates
+
+- **Unified safety gate, file undo & durable receipts (`safety_gate.py`)**: Workspace and selected JARVIS paths use a shared gate, SQLite receipts, and run records. Workspace file undo checks post-action state before restoring. Full browser coverage and crash-safe replay remain release blockers.
+- **Workspace approvals (`pc_tools.py`)**: Registered read-only tools can run without prompting. File mutations, PowerShell, and MCP calls require explicit approval.
+- **Provenance checks inspired by CaMeL (`safety_gate.py`)**: Web, file, and MCP outputs are tagged as untrusted provenance so external content can inform a task but can never authorize an action.
+- **Latency tail diagnostics & small-model-first routing (`ollama_client.py`, `trace_logger.py`)**: Tracks TTFT, `model_reload` (`load_duration`), `prompt_cache_miss`, and per-query energy (Wh) in `data/traces.db`, with automatic fallback from small fast models to larger models.
+- **Hardware tiers, setup benchmark & evaluation suite (`hw_setup.py`, `eval_suite.py`)**: `Lite`, `Standard`, and `Full` hardware tiers with an install-time throughput benchmark plus deterministic fixtures for WER calculation, wake-phrase matching, screen QA, and tool behavior ([EVAL_REPORT.md](docs/EVAL_REPORT.md)).
+- **`agentskills.io` Markdown skills & security scanner (`skills.py`, `skill_gallery.py`)**: Taught workflows save as human-readable `data/skills/<slug>/SKILL.md` files and pass a pre-load security scanner before execution.
+- **FTS5 session search & `USER.md` / `MEMORY.md` (`memory_engine.py`)**: Adds SQLite FTS5 full-text search across past sessions alongside vector embeddings and layered Markdown profiles.
+- **Hardened phone control, Tailscale ACLs & opt-in Telegram (`phone_chat.py`, `telegram_gateway.py`)**: Per-device revocable tokens, sliding-window rate limits, phone approve/deny prompts, voice memo uploads, VPN-scoped remote power dry runs with audit logging, [tailscale-acl-template.json](docs/tailscale-acl-template.json), and user-ID-whitelisted Telegram support.
+- **Windows auto-start, LAN Wake-on-LAN helper & remote desktop (`scripts/autostart_windows.ps1`, `wake_helper/`, `docs/REMOTE_DESKTOP.md`)**: Tray logon task with `--lazy-models`, Dockerized LAN WoL helper, and Sunshine/Moonlight + RustDesk setup guide.
+- **Cross-platform shims, open-source docs & demo skits (`platform_utils.py`, `CONTRIBUTING.md`, `demo_skit.py`)**: Windows/macOS/Linux helpers, contributor guide, issue templates, and screen-aware demo skit generator.
+- **Toggleable screen-recorder invisibility (`platform_utils.py`, `core.py`, `main.py`, `workspace_ui.py`)**: Request capture exclusion for supported BuddyAI windows (`WDA_EXCLUDEFROMCAPTURE` on Windows / `NSWindowSharingNone` on macOS) via the tray menu, **Assistant settings → Hide BuddyAI from screen recorders & screenshots**, or `Ctrl+Alt+H`.
+- **Customizable keyboard shortcuts (`shortcuts.py`, `main.py`, `workspace_ui.py`)**: Toggleable global hotkeys (`Ctrl+Alt+J` panel, `Ctrl+Alt+M` mic, `Ctrl+Alt+Space` push-to-talk, `Ctrl+Alt+X` stop, `Ctrl+Alt+H` screen-recorder hide, `Ctrl+Alt+K` quick ask) configurable in **Assistant settings**. Saved combinations take effect on restart.
+- **Anti-slop website & iterative production-backend pipeline (`web_builder.py`, `pc_tools.py`, `data/skills/web-*`)**: Automatically infers full-stack needs (user accounts, PBKDF2/bcrypt auth, SQLite/Pydantic layered architecture) from plain-English requests, scores UIs with `audit_website` (24-point anti-slop check), runs static backend checks with `verify_backend`, and tracks mid-run comments until an iteration acknowledges their IDs. These checks are advisory and do not establish working authentication or production readiness.
+- **Modular, toggleable install & features (`features.py`, `requirements-core.txt`, `scripts/install_buddy.ps1`)**: First-time setup asks which optional modules (`voice`, `coding`, `study`, `browser`, `phone`, `media`) you want and adds their dependencies to the core install. **Assistant settings** stores preferences. Re-run setup to install missing dependencies. Runtime module disabling is still pending.
+
+## Assistant settings
+
+Open **Tools & MCP → Assistant settings** to choose a wake word or phrase. Select a speaking voice or drop a clear 3–12 second clip to import a voice locally. Import requires FFmpeg, local speech recognition, and a supported NVIDIA GPU running F5-TTS. Use clips with the speaker’s permission. Buddy saves imported reference audio and its transcript under `data/voice_clips/`.
 
 ## What it does
 
 | Capability | What you can do | Implementation |
 | --- | --- | --- |
 | Voice and desktop UI | Say **“Hey Jarvis”**, use push-to-talk, or type in the tray panel. Hear replies while they are being generated and interrupt them when needed. | PyQt6, sounddevice, Silero VAD, faster-whisper/CTranslate2, Resemblyzer speaker verification, F5-TTS, Windows SAPI fallback. |
-| Screen and camera | Ask about a visible error or UI, read the active window, or use the webcam for a visual question. Optional presence and wave detection can start a check-in. | MSS, perceptual hashing, OpenCV, foreground-window tracking, and Qwen3-VL via Ollama. |
+| Screen and camera | Ask about a visible error or UI, read the active window, or ask what the webcam sees. The webcam opens only for that request and is released right after the frame is captured. | MSS, perceptual hashing, OpenCV, foreground-window tracking, and Qwen3-VL via Ollama. |
 | Conversation and memory | Continue a discussion, recall prior work and preferences, update remembered facts, or reset the current conversation. | Recent turns and compressed session notes plus SQLite facts and episodes, Nomic embeddings, cosine retrieval, and deduplication and supersession. |
 | Tools and desktop control | Inspect the screen, list processes and windows, read or edit permitted files, operate supported app controls, and manage lighting. | 17 registered function schemas, explicit-action checks, Win32, UI Automation, and a visible desktop cursor. |
+| Workspace approvals | Workspace file changes, terminal commands, and MCP calls require a fresh confirmation. Autopilot is paused while folder permissions and undo are being built. | `pc_tools.run` applies the gate before dispatch. Study tools use the same entry point. |
+| One-click MCP tools | Add Files, Browser, Memory, Web fetch, Time, Step-by-step thinking, Git, or GitHub from Tools & MCP with one **Add** button. If Node.js or uv is missing, Buddy offers to install it. | `mcp_catalog.py` installs the runtime with winget or Homebrew. MCP servers trust the OS certificate store, so first-run downloads work behind antivirus HTTPS scanning. Server errors appear in plain words. |
+| Free cloud brain (optional) | On weak PCs, turn on a free cloud model (NVIDIA, OpenRouter, Gemini, or any OpenAI-compatible service) in Tools & MCP for smarter, faster answers. It's off until you add a key. | `cloud_brain.py` converts Ollama's chat format to OpenAI's and back, including tool calls. Requests with screenshots or camera frames never leave the PC. If the cloud fails before the first word, Buddy answers with the local model. |
+| Instant commands | Time, date, volume, media keys, brightness, lock, and "open &lt;app or site&gt;" run in under a millisecond with no model call. Bare "stop" still means stop talking. | `instant.py` handles short, exact phrasings only; anything longer goes to the model. Apps come from Start Menu shortcuts and `Get-StartApps`, indexed in the background at startup. |
+| Voice on any PC | Speech in and out works without a GPU. | Without an NVIDIA GPU with 8 GB+ VRAM, Buddy uses Whisper `base.en` on the CPU (5 s of speech transcribes in about 0.4 s on 2 threads) and the Piper voice (60 MB, downloaded once; faster than real time on the CPU). The installer uses CPU PyTorch and skips F5 when there's no NVIDIA GPU. |
+| Live resource monitor & auto-downshift | Sidebar shows live VRAM and RAM use with **Pause** and **Stop** (`Ctrl+Alt+X`) buttons. Shrinks to a smaller model or Quiet mode when a game/editor starts, free VRAM drops, the laptop is on battery, or the GPU runs hot—with a 45 s recovery hold and an **Override** button. | `resource_monitor.py` polls every 5 s in a daemon thread; hysteresis prevents flip-flopping; `_stream` respects Pause, Quiet mode (`4096` ctx), and downshift. |
+| Weak-PC computer control | On PCs without a usable GPU (< 2 GB VRAM), Buddy uses commands and file APIs first, then UI Automation, with screenshots off by default, one step at a time, and no Autopilot. | `hw_setup.is_weak_pc()`, `pc_tools.WEAK_PC_CONTROL_PROMPT`, and `pc_tools.needs_approval()` lock out Autopilot and require confirmation on delete, send, buy, and settings actions. |
 | Browser agent teams | Split a research or comparison request among workers. Watch their independent cursors, share findings across tasks, produce a report, and stop individual jobs. | Async planner and scheduler, Playwright/CDP, per-agent pages or windows, shared findings, dependent writing and review, and load-aware concurrency. |
 | Routines and teaching | Schedule recurring checks or briefings and demonstrate a browser workflow for later reuse. | Persistent routine definitions, scheduling and change detection, and event capture compiled into reusable instructions. |
 | Original video | Ask for a skit or cinematic clip, review an idea informed by the active screen, revise it, then approve it for rendering. Check progress and retrieve the MP4. | Story and shot planning, Wan 2.2 TI2V via ComfyUI, optional reference images and clips, job files and resumable checkpoints, narration, captions, and FFmpeg assembly. |
@@ -42,7 +82,7 @@ flowchart LR
 ### Engineering decisions
 
 - **Low-latency audio.** The listener processes 16 kHz audio in 512-sample frames (32 ms). A voice-activity score and a volume floor that adapts to room noise filter short transients. Wake checks can run without changing the tray or light. A verified wake opens the conversation turn, and a wall-clock timeout handles a missing microphone signal. Sentence-level speech queues allow early playback, while cancellation discards stale audio and background announcements wait their turn.
-- **Local inference and grounding.** `qwen3-vl:8b-instruct` streams text and function calls from Ollama with a default 8,192-token context. Stable prompt instructions allow prefix caching. The current turn receives relevant screenshots, camera frames, and recalled facts. Conversation history stores text. Long-form replies can continue across generation limits.
+- **Local inference and grounding.** `qwen3-vl:8b-instruct` streams text and function calls from Ollama with a 12,288-token context. Every request uses the same value, because a different context size makes Ollama reload the model. Stable prompt instructions allow prefix caching. The current turn receives relevant screenshots, camera frames, and recalled facts. Conversation history stores text. Long-form replies can continue across generation limits.
 - **Two levels of memory.** Recent turns are kept verbatim and older session details are compressed. Durable facts and episodes use local embeddings and NumPy cosine similarity over SQLite records. The memory learner runs in the background, deduplicates repeated facts, and supersedes conflicting entries while retaining history.
 - **Task scheduling.** The planner can create up to 12 tasks per plan, including writer and reviewer tasks. The scheduler releases tasks after dependencies resolve, shares intermediate results, and supports cancellation. A global governor limits live browser workers based on RAM, CPU load, and battery state. Model calls have a separate concurrency budget to leave room for interactive requests.
 - **Computer interaction.** Browser workers send input to their own Playwright pages and draw independent cursors. The hub can recover from profile contention using a separate profile. On Windows, supported UI Automation actions can act directly on controls. Other desktop clicks and keys use shared system input and wait when the user is active.
@@ -71,13 +111,15 @@ Median is the usual middle value and p90 uses nearest rank. Initialization timer
 
 ## Run locally
 
-Install [Ollama](https://ollama.com/), [uv](https://docs.astral.sh/uv/), and a compatible NVIDIA driver on Windows. Use Python 3.11 and the dependencies in `requirements.txt`.
+**Simplest source setup on Windows:** get the project from GitHub, extract it, and open `Install-Buddy.bat` from the project folder. Follow the prompts to select modules. This is a development setup. The standalone Windows installer is currently unsigned and has not passed clean-machine release testing.
+
+**Developer setup:** install [Ollama](https://ollama.com/) and [uv](https://docs.astral.sh/uv/) on Windows. The full dependency list targets Python 3.11 and NVIDIA CUDA. Use the Windows setup script and CPU-compatible options for a machine without a supported NVIDIA GPU.
 
 ```powershell
 uv venv .venv --python 3.11
 uv pip install -r requirements.txt --python .venv\Scripts\python.exe --native-tls --index-strategy unsafe-best-match
 powershell -ExecutionPolicy Bypass -File scripts\setup_ollama.ps1
-.\run_jarvis.bat
+.\run_buddy.bat
 ```
 
 | Control | Shortcut or location |
@@ -103,11 +145,37 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_ollama.ps1
 | Generation, editing, and export | [`local_video.py`](local_video.py), [`video_references.py`](video_references.py), [`wan_animate.py`](wan_animate.py), [`openjutsu.py`](openjutsu.py), [`studio.py`](studio.py), [`publish.py`](publish.py) |
 | Network and hardware integrations | [`phone_chat.py`](phone_chat.py), [`phone_share.py`](phone_share.py), [`wake_lan.py`](wake_lan.py), [`light.py`](light.py) |
 
+### Resource use
+
+The app stays light when idle. Sensors and large models run only while a feature needs them.
+
+| Change | Effect |
+| --- | --- |
+| Webcam opens on demand | No background capture loop. The camera opens for a single request, reads a few frames so exposure settles, then releases (the webcam LED turns off). |
+| Speech and voice models load on first use | Whisper and F5-TTS load when the microphone or spoken replies are turned on, not at every startup. |
+| Characters repaint only when they change | Mascots redraw while working, blinking, or following the pointer. They skip frames while idle, and hidden or minimized windows are skipped. |
+| Ghost cursor timer stops when hidden | The overlay timer runs only during an agent's on-screen movement. |
+| One context length for all requests | Chat, study, and background calls share one `num_ctx`, so Ollama keeps the chat model loaded instead of reloading it between tasks. |
+
+**Measured at idle** (one session on the reference workstation, app running with the chat model loaded):
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Process CPU, one core | about 24% | about 1.7% |
+| Private memory | 6,150 MB | 2,350 MB |
+| Threads | 140 | 78 |
+| GPU memory in use (`nvidia-smi`, chat and embedding models) | about 9,675 MiB | about 10,980 MiB, under the 13,500 MiB guard |
+
+The "before" figures come from the same app before these changes and are a single sample, so treat them as approximate. GPU memory went up because the 12,288-token context reserves more cache than the earlier 8,192 setting, and it still stays under the guard.
+
+**Trade-off:** presence detection (greeting you when you return) and wave check-ins relied on a continuously running camera. They no longer run, so the camera is only used when you ask it to look.
+
 ## Validation
 
 The following checks can run independently of a full voice or media session. The phone check uses loopback, and the publishing check fakes external services. The browser guard test requires a Playwright-compatible browser.
 
 ```powershell
+.venv\Scripts\python.exe -X utf8 -m pytest -q
 .venv\Scripts\python.exe -X utf8 scripts\wake_gate_test.py
 .venv\Scripts\python.exe -X utf8 scripts\team_workspace_test.py
 .venv\Scripts\python.exe -X utf8 scripts\phone_chat_test.py
@@ -117,19 +185,38 @@ The following checks can run independently of a full voice or media session. The
 
 The checks cover wake gating and speaker rejection, desktop routing and agent scheduling, phone authentication and message forwarding, guarded browser actions, and idempotent publishing retries. [`scripts/smoke_test.py`](scripts/smoke_test.py) and [`scripts/long_reply_test.py`](scripts/long_reply_test.py) exercise local Ollama with an installed model. Logs record voice, model, and job timings. Word error rate, speaker false-accept rates, visual grounding accuracy, and benchmarked agent task success are open evaluation areas.
 
-## Resume bullets
+## Roadmap (what needs to be added)
 
-**BuddyAI (JARVIS) | Local Multimodal AI Copilot**
+### Workspace reliability
+- **Workspace chat `(no reply)` after tool calls:** reasoning/thinking models like `gpt-oss:20b` can return empty `message.content`. Workspace now retries once without tools and gives an explicit status if no final reply arrives. Internal reasoning is never displayed.
 
-*Python, PyTorch/CUDA, Ollama, Qwen3-VL, Playwright, FastAPI, SQLite*
+### Planned features
+- **Secret scrubbing for cloud brain:** redact API keys, one-time codes, passwords, and card numbers before any text is sent to a cloud model.
+- **Unified approval gate & scoped Autopilot:** route every tool call (including MCP) through one gate; limit Autopilot to reversible actions inside user-approved folders; ensure web content can never authorize actions.
+- **File undo & run log:** back up files before edit, move, overwrite, or delete; treat PowerShell as permanent unless known safe; add a run log showing what Buddy did, what it verified, and what can be reversed.
+- **Proof of done:** verify file and command results in code after each action.
+- **Assistant menu (Name, Voice, Wake phrase):** default name **Buddy** / wake phrase **"Hey Buddy"**; UI to change name, wake phrase, and voice, preview voice, test wake phrase, warn on accidental-trigger phrases, and reset to defaults.
+- **Hardware tiers (Lite / Standard / Full) & setup benchmark:** run a quick per-model benchmark at setup (speed + peak memory) instead of guessing from GPU name; Lite tier (2 GB VRAM / 8 GB RAM, `qwen3.5:2b` or `0.8b`, 4096 ctx, thinking off, greyed-out unavailable options with reasons and override).
+- **Speed & latency polish:** small model + short context for easy requests with one retry on the bigger model if a check fails; trim/summarize old conversation; send only the tools a task needs.
+- **Idle background job queue:** pause background jobs when RAM is nearly full and run queued heavy jobs when the PC is idle.
+- **First-launch experience:** show GPU, RAM, and disk needs per tier before download, a plain privacy/safety summary, and one-click starter tasks.
+- **UI-Automation Pilot:** drive Windows apps by accessibility button/field names (screenshots only as a last resort), stop on Esc-twice or mouse move, never type passwords or card numbers, and pause after a step budget to ask before continuing.
+- **Personal tools:** reminders, morning brief, weather, Google Calendar (secret ICS link), and Gmail read/draft (app password).
 
-Choose the bullets that match the role:
+### Research notes
 
-- **Applied AI and real-time systems.** Built a local voice-and-vision copilot for Windows using CUDA speech recognition, Qwen3-VL, and streaming speech. Measured **614 ms median and 1.65 s p90** from turn start to first sentence queued for speech across **100** logged turns on a single 16 GB GPU.
-- **AI agents and orchestration.** Designed a dependency-aware scheduler for **3 simultaneous jobs**, **6 browser workers**, and **12 tasks per plan**, with shared findings, cancellable workers, reviewer handoffs, and separate resource budgets for browsing and inference.
-- **Retrieval and tool use.** Built a local memory system with SQLite, Nomic embeddings, cosine retrieval, and fact supersession. Integrated **17 function schemas** for grounded desktop, browser, scheduling, and media workflows.
-- **ML systems and media.** Built a local video pipeline with screen-informed proposals and human approval, checkpointed ComfyUI jobs, reference-guided generation, segmented motion transfer, and FFmpeg export.
-- **Reliability and product engineering.** Added token-authenticated WebSocket phone access, browser profile recovery, and regression tests for wake gating, worker scheduling, action guards, and publish deduplication.
+- [Cordon](https://arxiv.org/pdf/2606.17573) is relevant to Ghost Run. Stage file changes and external effects separately, then validate the original state before applying an approved change.
+- [DeltaBox](https://arxiv.org/html/2605.22781v1) is useful as a checkpointing reference. Its Linux overlay and process checkpoint mechanisms do not directly supply Windows undo.
+- [CaMeL](https://arxiv.org/abs/2503.18813) motivates an explicit separation between trusted user authority and content supplied by files or websites. Buddy's current prompt and per-call approval do not implement that architecture.
+- [Work2Skill](https://arxiv.org/abs/2610.12984) informs demonstrations that become editable skills. [AppAgent-Claw](https://arxiv.org/html/2606.05171) informs structured actions, replay and verification. [OpenJarvis](https://hazyresearch.stanford.edu/blog/2026-05-15-minions-to-openjarvis-retrospective) is relevant to local execution and collecting useful traces.
+
+### Release checks still open
+
+Remote shutdown, restart, and sleep are dry-run only. An unsigned installer is a development artifact.
+
+- Run the untrusted-page deletion scenario in a disposable VM after the shared gate covers the browser and desktop executors.
+- Kill a worker mid-run and verify that durable action receipts prevent duplicate effects after restart. The current Workspace duplicate guard is in memory and only covers one turn.
+- Verify installer signing and uninstall on a clean Windows machine, then benchmark the three hardware tiers.
 
 ## License
 

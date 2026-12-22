@@ -15,3 +15,7 @@ skills/vendor/
 # custom voice override
 assets/voice_ref.wav
 assets/voice_ref.txt
+
+# Generated release packages and local deployment linkage
+/dist/
+.vercel/

@@ -21,8 +21,9 @@ onnxruntime>=1.20
 sounddevice>=0.5
 soundfile>=0.12
 
-# Speech out (zero-shot voice cloning)
+# Speech out: zero-shot voice cloning on strong NVIDIA GPUs, Piper on the CPU everywhere else
 f5-tts>=1.1.0
+piper-tts>=1.9
 
 # Perception
 opencv-contrib-python>=4.10,<5   # contrib (mediapipe needs it); 5.x dropped CascadeClassifier

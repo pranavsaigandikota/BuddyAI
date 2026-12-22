@@ -612,6 +612,8 @@ class ActionEngine:
         self.teacher = None  # teach.Teacher, attached by the runtime
 
     async def call(self, name: str, args: dict[str, Any] | str | None, user_text: str = "") -> str:
+        from safety_gate import Provenance, classify_risk, gate, verify_tool_result
+
         if isinstance(args, str):
             try:
                 args = json.loads(args) if args.strip() else {}
@@ -627,6 +629,20 @@ class ActionEngine:
                 "Not executed: the user didn't clearly ask for this action. Don't retry; briefly ask what they want "
                 "you to do."
             )
+        tier = classify_risk(name, args)
+        cached = gate.check_duplicate(name, args)
+        if cached is not None:
+            return cached
+        allowed, reason, approved_by = await gate.authorize_async(
+            name, args, user_text=user_text, provenance=Provenance.TRUSTED_USER, source="jarvis"
+        )
+        if not allowed:
+            gate.store.log_run(
+                turn_id="", tool=name, args=args, risk_tier=tier,
+                decision="blocked", approved_by=approved_by, status="blocked",
+                verified=False, duration_ms=0.0, result_preview=reason,
+            )
+            return reason
         state.set_status(Status.ACTING, name.replace("_", " "))
         bus.emit("tool", {"name": name, "args": {k: (str(v)[:80]) for k, v in args.items()}})
         t0 = time.perf_counter()
@@ -635,7 +651,17 @@ class ActionEngine:
         except Exception as e:
             log.exception("tool %s failed", name)
             result = f"Tool error: {e}"
-        log.info("tool %s(%s) -> %.0f ms: %s", name, json.dumps(args)[:200], (time.perf_counter() - t0) * 1000, result[:160])
+        dur_ms = (time.perf_counter() - t0) * 1000
+        verified, _vmsg = verify_tool_result(name, args, result)
+        if verified:
+            gate.record_receipt(name, args, result)
+        gate.store.log_run(
+            turn_id="", tool=name, args=args, risk_tier=tier,
+            decision="allowed", approved_by=approved_by,
+            status="ok" if verified else "unverified", verified=verified,
+            duration_ms=dur_ms, result_preview=result,
+        )
+        log.info("tool %s(%s) -> %.0f ms: %s", name, json.dumps(args)[:200], dur_ms, result[:160])
         return result
 
     async def process_monitor(self, args: dict) -> str:

@@ -1,0 +1,24 @@
+{
+  "tagOwners": {
+    "tag:buddy-pc": ["autogroup:admin"],
+    "tag:buddy-phone": ["autogroup:admin"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:buddy-phone"],
+      "dst": [
+        "tag:buddy-pc:8765",
+        "tag:buddy-pc:47984-48010",
+        "tag:buddy-pc:21118-21119"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "tag:buddy-phone",
+      "accept": ["tag:buddy-pc:8765"],
+      "deny": ["tag:buddy-pc:22", "tag:buddy-pc:3389", "tag:buddy-pc:445"]
+    }
+  ]
+}

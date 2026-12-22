@@ -183,7 +183,7 @@ class WaveDetector:
 
 # ============================================================================ camera
 class CameraStream(threading.Thread):
-    """Background webcam reader with a 1-frame ring buffer, motion and presence signals."""
+    """On-demand webcam reader: opens the camera only when asked to look, then releases it immediately."""
 
     def __init__(self) -> None:
         super().__init__(name="camera", daemon=True)
@@ -192,17 +192,16 @@ class CameraStream(threading.Thread):
         if settings.camera_enabled:
             self.enabled.set()
         self._stop = threading.Event()
-        self.motion = 0.0                 # EMA of frame-to-frame change
+        self._cap_lock = threading.Lock()
+        self.motion = 0.0
         self.last_significant_change = 0.0
         self.changed_since_note = False
         self.user_present: bool | None = None
         self._last_face = 0.0
-        self.face_box: tuple[int, int, int, int] | None = None   # 160x120 coords
+        self.face_box: tuple[int, int, int, int] | None = None
         self.away_since = 0.0
         self.opened = False
         self.index: int | None = None
-        self.waves = WaveDetector()
-        self._face = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
         bus.on("setting:camera_enabled", lambda v: self.enabled.set() if v else self.enabled.clear())
 
     def _open(self) -> cv2.VideoCapture | None:
@@ -230,39 +229,38 @@ class CameraStream(threading.Thread):
     def latest(self) -> np.ndarray | None:
         return self.frames[-1] if self.frames and self.opened else None
 
+    def grab_once(self) -> np.ndarray | None:
+        """Open the camera on demand, grab one exposed frame, and release it immediately."""
+        with self._cap_lock:
+            cap = self._open()
+            if cap is None:
+                log.warning("no camera available for on-demand capture")
+                return None
+            try:
+                w, h = PERCEPTION.camera_size
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+                self.opened = True
+                bus.emit("camera_state", "on")
+                frame = None
+                for _ in range(4):  # let auto-exposure settle
+                    ok, f = cap.read()
+                    if ok:
+                        frame = f
+                    time.sleep(0.03)
+                return frame
+            finally:
+                cap.release()  # releasing turns the webcam LED off
+                self.opened = False
+                bus.emit("camera_state", "off")
+
     def jpeg_b64(self, max_side: int | None = None) -> str | None:
-        f = self.latest()
+        f = self.latest() or self.grab_once()
         return None if f is None else to_b64_jpeg(f, PERCEPTION.camera_jpeg_quality, max_side)
 
     def run(self) -> None:
-        missing_since = 0.0
-        while not self._stop.is_set():
-            self.enabled.wait()
-            if self._stop.is_set():
-                break
-            cap = self._open()
-            if cap is None:
-                if not missing_since:
-                    missing_since = time.time()
-                    log.warning("no camera available; retrying every 5s (voice and screen keep working)")
-                    bus.emit("camera_state", "unavailable")
-                self._stop.wait(5)
-                continue
-            if missing_since:
-                bus.emit("camera_state", "recovered")
-                missing_since = 0.0
-            w, h = PERCEPTION.camera_size
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-            self.opened = True
-            bus.emit("camera_state", "on")
-            log.info("camera opened")
-            self._loop(cap)
-            cap.release()  # releasing turns the webcam LED off
-            self.opened = False
-            self.frames.clear()
-            self.user_present = None
-            bus.emit("camera_state", "off")
+        # On-demand only: do not keep the webcam open in the background.
+        return
 
     def _loop(self, cap: cv2.VideoCapture) -> None:
         ref = None

@@ -1,0 +1,11 @@
+# macOS dependencies for Buddy AI Workspace (chat, deep research, Study, MCP, local tools)
+PyQt6>=6.7
+httpx>=0.27
+psutil>=5.9
+Pillow>=10.0
+mss>=9.0
+numpy>=1.26
+pypdf>=4.0
+python-docx>=1.1
+beautifulsoup4>=4.12
+piper-tts>=1.9

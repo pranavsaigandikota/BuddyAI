@@ -9,20 +9,28 @@ Start: ``start_phone_chat(jarvis)`` after boot. Tray uses ``phone_chat_url()``.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import secrets
 import socket
 import threading
 import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    from fastapi import Request
+except ImportError:  # pragma: no cover
+    Request = Any  # type: ignore[assignment,misc]
 
 from config import DATA_DIR, PHONE, ROOT
 
 log = logging.getLogger("jarvis.phone")
 
 AUTH_PATH = DATA_DIR / "phone_chat_auth.json"
+DEVICES_PATH = DATA_DIR / "phone_devices.json"
 HTML_PATH = ROOT / "assets" / "phone_chat.html"
 
 _server_thread: threading.Thread | None = None
@@ -170,30 +178,159 @@ def share_with_phone(path: str, caption: str = "", *, prefer_drive: bool = True)
     return payload
 
 
+# --------------------------------------------------------------------------- per-device tokens & rate limit
+_devices_lock = threading.Lock()
+
+
+def _load_devices() -> dict[str, dict]:
+    try:
+        if DEVICES_PATH.is_file():
+            return json.loads(DEVICES_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _save_devices(devs: dict[str, dict]) -> None:
+    DEVICES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DEVICES_PATH.write_text(json.dumps(devs, indent=2), encoding="utf-8")
+
+
+def issue_device_token(label: str = "phone") -> dict[str, str]:
+    """Create a revocable per-device token."""
+    dev_id = f"dev_{secrets.token_hex(4)}"
+    tok = f"jdev_{secrets.token_urlsafe(24)}"
+    with _devices_lock:
+        devs = _load_devices()
+        devs[dev_id] = {
+            "device_id": dev_id,
+            "label": label,
+            "token": tok,
+            "revoked": False,
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _save_devices(devs)
+    return {"device_id": dev_id, "label": label, "token": tok}
+
+
+def revoke_device_token(device_id: str) -> bool:
+    with _devices_lock:
+        devs = _load_devices()
+        if device_id not in devs:
+            return False
+        devs[device_id]["revoked"] = True
+        _save_devices(devs)
+    return True
+
+
+def list_devices() -> list[dict]:
+    with _devices_lock:
+        devs = _load_devices()
+    return [
+        {k: v for k, v in d.items() if k != "token"}
+        for d in devs.values()
+    ]
+
+
+class RateLimiter:
+    """Sliding-window rate limiter per client key."""
+
+    def __init__(self, max_calls: int = 60, window_s: float = 60.0) -> None:
+        self.max_calls = max_calls
+        self.window_s = window_s
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= self.max_calls:
+                return False
+            q.append(now)
+            return True
+
+
+_rate_limiter = RateLimiter(max_calls=90, window_s=60.0)
+_remote_limiter = RateLimiter(max_calls=12, window_s=60.0)
+
+
+def is_vpn_or_local_ip(ip_str: str | None) -> bool:
+    """Allow only loopback or Tailscale CGNAT (100.64.0.0/10) for sensitive remote control."""
+    if not ip_str:
+        return False
+    host = ip_str.split("%")[0].strip()
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.is_loopback:
+            return True
+        if isinstance(addr, ipaddress.IPv4Address):
+            return addr in ipaddress.ip_network("100.64.0.0/10")
+        return False
+    except ValueError:
+        return False
+
+
 # --------------------------------------------------------------------------- FastAPI app
-def _check_token(header_token: str | None, query_token: str | None) -> bool:
+def authenticate_token(header_token: str | None, query_token: str | None) -> str | None:
+    """Return device_id ('primary' or 'dev_...') if valid and not revoked, else None."""
     got = (header_token or query_token or "").strip()
     if got.lower().startswith("bearer "):
         got = got[7:].strip()
-    if not _token or not got:
-        return False
-    try:
-        return secrets.compare_digest(got, _token)
-    except (TypeError, ValueError):
-        return False
+    if not got:
+        return None
+    if _token:
+        try:
+            if secrets.compare_digest(got, _token):
+                return "primary"
+        except (TypeError, ValueError):
+            pass
+    with _devices_lock:
+        devs = _load_devices()
+    for dev_id, info in devs.items():
+        if info.get("revoked"):
+            continue
+        tok = info.get("token", "")
+        if tok and secrets.compare_digest(got, tok):
+            return dev_id
+    return None
+
+
+def _check_token(header_token: str | None, query_token: str | None) -> bool:
+    return authenticate_token(header_token, query_token) is not None
 
 
 def build_app(send_text: Callable[[str], None], ready_check: Callable[[], bool]):
-    from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+    from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
     from fastapi.responses import FileResponse, HTMLResponse
     from phone_share import drive_status, queue_image_b64, resolve_media, store_bytes, store_b64
+    from safety_gate import gate
     from wake_lan import send_wol, wol_report, parse_mac_arg
 
     app = FastAPI(title="JARVIS Phone Chat", docs_url=None, redoc_url=None)
 
-    def require(auth: str | None, x_token: str | None, q: str | None = None) -> None:
-        if not _check_token(auth or x_token, q):
+    def _notify_approval(req) -> None:
+        _broadcast("approval_request", {
+            "req_id": req.req_id,
+            "tool": req.tool,
+            "args": req.args,
+            "risk_tier": req.risk_tier.value,
+            "summary": req.summary,
+            "second_confirm": req.second_confirm,
+        })
+
+    gate.set_async_notifier(_notify_approval)
+
+    def require(auth: str | None, x_token: str | None, q: str | None = None, client_ip: str = "unknown") -> str:
+        if not _rate_limiter.allow(client_ip):
+            raise HTTPException(429, "rate limit exceeded")
+        dev_id = authenticate_token(auth or x_token, q)
+        if not dev_id:
             raise HTTPException(401, "bad or missing token")
+        return dev_id
 
     @app.get("/")
     async def index():
@@ -324,6 +461,174 @@ def build_app(send_text: Callable[[str], None], ready_check: Callable[[], bool])
             mac = parse_mac_arg(body.get("mac"))
             return send_wol(mac, broadcast=body.get("broadcast") or "255.255.255.255")
         except Exception as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/approvals")
+    async def approvals_list(
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        require(authorization, x_jarvis_token, token)
+        return {"pending": gate.list_pending()}
+
+    @app.post("/api/approvals/{req_id}/decide")
+    async def approvals_decide(
+        req_id: str,
+        body: dict,
+        request: Request,
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        ip = request.client.host if request.client else "unknown"
+        dev_id = require(authorization, x_jarvis_token, token, client_ip=ip)
+        approved = bool(body.get("approved", False))
+        ok = gate.resolve_approval(req_id, approved, decided_by=f"phone:{dev_id}")
+        if not ok:
+            raise HTTPException(404, "approval request not found or already resolved")
+        _broadcast("approval_resolved", {"req_id": req_id, "approved": approved, "by": dev_id})
+        return {"ok": True, "req_id": req_id, "approved": approved}
+
+    @app.get("/api/devices")
+    async def devices_get(
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        require(authorization, x_jarvis_token, token)
+        return {"devices": list_devices()}
+
+    @app.post("/api/devices/issue")
+    async def devices_issue(
+        body: dict | None = None,
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        dev_id = require(authorization, x_jarvis_token, token)
+        if dev_id != "primary":
+            raise HTTPException(403, "only primary token can issue device tokens")
+        label = str((body or {}).get("label") or "phone")[:40]
+        return issue_device_token(label)
+
+    @app.post("/api/devices/revoke")
+    async def devices_revoke(
+        body: dict,
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        dev_id = require(authorization, x_jarvis_token, token)
+        if dev_id != "primary":
+            raise HTTPException(403, "only primary token can revoke device tokens")
+        target = str(body.get("device_id") or "")
+        if not revoke_device_token(target):
+            raise HTTPException(404, "device_id not found")
+        return {"ok": True, "revoked": target}
+
+    @app.post("/api/voice")
+    async def voice_memo(
+        file: UploadFile = File(...),
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        require(authorization, x_jarvis_token, token)
+        data = await file.read()
+        if not data:
+            raise HTTPException(400, "empty voice memo")
+        stored = store_bytes(data, file.filename or "voice_memo.webm")
+        _broadcast("phone_voice_memo", {"media_id": stored["id"], "filename": stored["filename"]})
+        if ready_check():
+            send_text(f"[Voice memo attached: {stored['path']}]")
+        return {"ok": True, "media_id": stored["id"], "url": f"/api/media/{stored['id']}"}
+
+    @app.get("/api/remote/desktop")
+    async def remote_desktop_info(
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        require(authorization, x_jarvis_token, token)
+        ts_ip = detect_tailscale_ip()
+        return {
+            "tailscale_ip": ts_ip,
+            "sunshine_moonlight": {
+                "host": ts_ip or "127.0.0.1",
+                "port": 47989,
+                "guide": "docs/REMOTE_DESKTOP.md",
+            },
+            "rustdesk": {
+                "host": ts_ip or "127.0.0.1",
+                "port": 21118,
+                "guide": "docs/REMOTE_DESKTOP.md",
+            },
+        }
+
+    @app.get("/api/remote/audit")
+    async def remote_audit_get(
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        require(authorization, x_jarvis_token, token)
+        return {"audit": gate.store.recent_remote_audit(40)}
+
+    @app.post("/api/remote/power")
+    async def remote_power(
+        body: dict,
+        request: Request,
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        ip = request.client.host if request.client else "unknown"
+        dev_id = require(authorization, x_jarvis_token, token, client_ip=ip)
+        if not _remote_limiter.allow(ip):
+            raise HTTPException(429, "remote power rate limit exceeded")
+        if not is_vpn_or_local_ip(ip):
+            gate.store.log_remote_audit(dev_id, ip, "remote_power", "blocked_non_vpn", str(body))
+            raise HTTPException(403, "remote power requires Tailscale VPN or localhost")
+        action = str(body.get("action") or "").lower().strip()
+        if action not in ("wake", "sleep", "shutdown", "restart"):
+            raise HTTPException(400, "action must be wake, sleep, shutdown, or restart")
+        if action in ("sleep", "shutdown", "restart") and body.get("confirm") is not True:
+            gate.store.log_remote_audit(dev_id, ip, action, "awaiting_second_confirm", "confirm=true required")
+            raise HTTPException(409, f"Second confirmation required: resend with confirm=true to {action}")
+        if action == "wake":
+            try:
+                mac = parse_mac_arg(body.get("mac"))
+                res = send_wol(mac, broadcast=body.get("broadcast") or "255.255.255.255")
+                gate.store.log_remote_audit(dev_id, ip, "wake", "executed", json.dumps(res))
+                return res
+            except Exception as e:
+                gate.store.log_remote_audit(dev_id, ip, "wake", "error", str(e))
+                raise HTTPException(400, str(e)) from e
+        # Dry-run safe mode by default unless execute=true and confirmed
+        if not body.get("execute", False):
+            gate.store.log_remote_audit(dev_id, ip, action, "dry_run_confirmed", "no OS power call")
+            return {"ok": True, "action": action, "dry_run": True}
+        gate.store.log_remote_audit(dev_id, ip, action, "execution_disabled", "dry-run only")
+        raise HTTPException(503, "Remote sleep, shutdown, and restart are currently dry-run only.")
+
+    @app.post("/api/builds/{session_id}/comment")
+    async def build_comment_endpoint(
+        session_id: str,
+        body: dict,
+        authorization: str | None = Header(None),
+        x_jarvis_token: str | None = Header(None, alias="X-Jarvis-Token"),
+        token: str | None = Query(None),
+    ):
+        require(authorization, x_jarvis_token, token)
+        from web_builder import add_build_comment
+        try:
+            sess = add_build_comment(session_id, str(body.get("comment") or ""))
+            _broadcast("build_comment", {"session_id": session_id, "comment": body.get("comment")})
+            return {"ok": True, "session_id": session_id, "pending_comments": len(sess.get("pending_comments", []))}
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
             raise HTTPException(400, str(e)) from e
 
     @app.websocket("/ws")

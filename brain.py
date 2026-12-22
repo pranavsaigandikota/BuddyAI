@@ -19,7 +19,8 @@ import time
 
 from config import ANTILOOP, ASSISTANT_NAME, AUDIO, LLM, PERCEPTION
 from actions_mcp import explicit_action_request
-from core import Status, bus, settings, state
+from core import Status, bus, settings, state, wake_phrase
+import instant
 from ollama_client import OllamaClient
 
 log = logging.getLogger("jarvis.brain")
@@ -351,6 +352,14 @@ class Brain:
         self._cut_carry = None
         reply = ""
         try:
+            quick = None if source == "camera" else await asyncio.to_thread(instant.try_run, text)
+            if quick:
+                bus.emit("reply_delta", quick)
+                self._speak_now(quick, turn_id)
+                self._remember_exchange(text, quick)
+                bus.emit("reply_done", quick)
+                log.info("instant command in %.2fs: %r", time.perf_counter() - t0, quick)
+                return
             ws = self.perception.snapshot()
             try:
                 memories = await asyncio.wait_for(self.memory.retrieve(text), timeout=2.0)
@@ -845,7 +854,7 @@ class Brain:
                         note = await self._ambient
                         p.set_screen_note(note)
                         if ERROR_WORDS.search(note):
-                            bus.emit("hint", f"I can see an error on screen. Say \"{AUDIO.wake_word}, help with this error\".")
+                            bus.emit("hint", f"I can see an error on screen. Say \"{wake_phrase()}, help with this error\".")
                 elif (
                     settings.camera_enabled and p.camera.opened and p.camera.changed_since_note and p.camera.user_present
                     and now - p.camera_note_t >= PERCEPTION.ambient_camera_every_s
@@ -935,6 +944,7 @@ class Jarvis:
     def start(self) -> None:
         threading.Thread(target=self._run_loop, name="asyncio", daemon=True).start()
         self.perception.start()
+        instant.warm()
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self.loop)

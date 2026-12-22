@@ -1,0 +1,666 @@
+"""Full local PC, web, and MCP tools for Buddy agents.
+
+Runs locally on the user's Windows PC: read, write, edit, move, delete files; run PowerShell; open apps/URLs;
+search the web and read pages; plus any connected MCP servers from mcp_client.
+"""
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import html
+import json
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+import httpx
+
+import howto
+import mcp_client
+from config import DATA_DIR, LLM
+
+RESEARCH_FILE = DATA_DIR / "research.json"
+DEFAULT_REASONING_MODEL = "gpt-oss:20b"
+DEFAULT_CODING_MODEL = "qwen3-coder:30b"
+DEFAULT_CTX = RESEARCH_CTX = LLM.num_ctx
+VRAM_CAP_MIB = 13500  # stay comfortably below 14 GB with breathing room
+
+TOOLS_PROMPT = """You run locally on the user's own Windows PC with full access to this machine and the web.
+You have tools to list folders, find, read, create, edit, move and delete files, search inside files, run PowerShell commands, open apps or URLs, search the web, read web pages, and use any connected MCP tools.
+When the user asks you to inspect, build, fix, run, install, open, or research anything, use your tools directly instead of saying you can't or asking them to paste files. Paths like C:\\... are on this PC. The user's home folder is {home}.
+For a project folder: list it, read the README and main files, then act or answer from what you read.
+When building a website, web app, or backend: design the palette/typography first (no purple-pink AI gradients, sparkle/emoji tiles, or dead '#' links), build a real working backend (FastAPI/Express + SQLite) wired to the frontend, and run audit_website (>= 18/24) and verify_backend before finishing."""
+
+DEEP_RESEARCH_PROMPT = """Deep research is on. Take your time and be thorough:
+1. Work out which questions need answering.
+2. Investigate each with the tools: read every relevant file, search the web several times with different wordings, and open the most useful pages. Don't stop at the first result.
+3. Only then write a complete answer: a short summary first, then sections with headings and specifics (names, numbers, dates), then what you'd recommend, and finally the sources you used (page links and file paths)."""
+
+DEEP_RESEARCH_NUDGE = """Not enough research yet ({steps} tool calls, {searches} web searches, {pages} pages or files read). Keep investigating before you answer: search the web with new wordings that cover other angles, open the best results with read_webpage, and read any files you haven't. When you have at least 10 tool calls, 3 searches and 3 sources read, write the full answer."""
+
+FORMAT_PROMPT = "Format with Markdown: short headings, bullet lists, **bold** key terms. No horizontal rules or block quotes."
+
+WEAK_PC_CONTROL_PROMPT = """Weak-PC computer control mode (no usable GPU):
+- Use shell commands and file APIs first, then Windows UI Automation. Screenshots are off by default and a last resort.
+- Do one step at a time and verify the result before taking the next step.
+- Always confirm before sending, buying, deleting, or changing settings.
+- If a UI control cannot be identified reliably, stop and ask the user instead of guessing."""
+
+SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".cache", "AppData",
+             "$Recycle.Bin", "Windows", ".idea", ".turbo", "target"}
+TEXT_LIMIT = 14000
+
+
+def _fn(name: str, description: str, props: dict, required: list[str]) -> dict:
+    return {"type": "function", "function": {"name": name, "description": description,
+            "parameters": {"type": "object", "properties": props, "required": required}}}
+
+
+_S = {"type": "string"}
+TOOLS = [
+    _fn("list_folder", "List the files and subfolders in a folder on this PC.", {"path": _S}, ["path"]),
+    _fn("read_file", "Read a text, code, PDF or Word file on this PC. Long files come in parts; pass start_line to continue.",
+        {"path": _S, "start_line": {"type": "integer"}}, ["path"]),
+    _fn("write_file", "Create or overwrite a file on this PC with the given text content (creates parent folders automatically).",
+        {"path": _S, "content": _S}, ["path", "content"]),
+    _fn("edit_file", "Replace an exact piece of text in a file on this PC with new text.",
+        {"path": _S, "old_text": _S, "new_text": _S}, ["path", "old_text", "new_text"]),
+    _fn("move_path", "Move or rename a file or folder on this PC.",
+        {"source": _S, "destination": _S}, ["source", "destination"]),
+    _fn("delete_path", "Delete a file or folder on this PC.", {"path": _S}, ["path"]),
+    _fn("find_files", "Find files or folders by name (wildcards allowed, e.g. *.py or *report*) under a folder, "
+        "the user's home folder by default.", {"name": _S, "folder": _S}, ["name"]),
+    _fn("search_text", "Search inside the text files under a folder for a word or phrase.", {"query": _S, "folder": _S},
+        ["query", "folder"]),
+    _fn("run_powershell", "Run any PowerShell command on this PC and get its output (scripts, git, npm, python, system tasks, etc.).",
+        {"command": _S, "cwd": _S}, ["command"]),
+    _fn("open_app_or_url", "Open a file, folder, Windows app, or URL on this PC.", {"target": _S}, ["target"]),
+    _fn("web_search", "Search the web. Returns result titles, links and snippets.", {"query": _S}, ["query"]),
+    _fn("read_webpage", "Read the text of a web page.", {"url": _S}, ["url"]),
+    _fn("audit_website", "Score a website folder out of 24 for AI-slop tells (gradients, emoji tiles, dead links, missing viewport) and return fixes.", {"path": _S}, ["path"]),
+    _fn("verify_backend", "Verify a Python or Node backend compiles cleanly and exposes real API route handlers.", {"path": _S}, ["path"]),
+    _fn("plan_fullstack_app", "Infer full-stack requirements (auth/accounts, DB, layered backend) and start an iterative build session.", {"goal": _S, "path": _S}, ["goal", "path"]),
+    _fn("build_comment", "Add a mid-run user comment or new requirement to an active iterative build session.", {"session_id": _S, "comment": _S}, ["session_id", "comment"]),
+    _fn("check_build_iteration", "Run frontend and static backend checks. Pass comment IDs only after implementing and checking those changes.", {"session_id": _S, "addressed_comment_ids": {"type": "array", "items": _S}}, ["session_id"]),
+]
+
+
+def _routing_cfg() -> dict:
+    try:
+        data = json.loads(RESEARCH_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_routing_cfg(updates: dict) -> None:
+    cfg = _routing_cfg()
+    cfg.update(updates)
+    RESEARCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+    RESEARCH_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def routing_settings() -> dict:
+    cfg = _routing_cfg()
+    return {
+        "auto_route": bool(cfg.get("auto_route", True)),
+        "chat_model": cfg.get("chat_model") or LLM.model,
+        "reasoning_model": cfg.get("reasoning_model") or cfg.get("model") or DEFAULT_REASONING_MODEL,
+        "coding_model": cfg.get("coding_model") or DEFAULT_CODING_MODEL,
+        "setup_prompt_shown": bool(cfg.get("setup_prompt_shown", False)),
+        "autopilot": bool(cfg.get("autopilot", False)),
+    }
+
+
+def set_routing_setting(key: str, value) -> None:
+    _save_routing_cfg({key: value})
+
+
+def chat_model() -> str:
+    return routing_settings()["chat_model"]
+
+
+def set_chat_model(name: str) -> None:
+    set_routing_setting("chat_model", name)
+
+
+def setup_prompt_shown() -> bool:
+    return routing_settings()["setup_prompt_shown"]
+
+
+def mark_setup_prompt_shown() -> None:
+    set_routing_setting("setup_prompt_shown", True)
+
+
+def research_model() -> str:
+    return routing_settings()["reasoning_model"]
+
+
+def set_research_model(name: str) -> None:
+    set_routing_setting("reasoning_model", name)
+
+
+def installed_models() -> set[str]:
+    try:
+        return {m.get("name", "") for m in _ollama("/api/tags").get("models", []) if m.get("name")}
+    except Exception:
+        return set()
+
+
+def classify_task(user_text: str) -> str:
+    """Use the fast local chat model to route a request to 'coding', 'reasoning', or 'chat'."""
+    if not (user_text or "").strip():
+        return "chat"
+    try:
+        res = _ollama("/api/chat", {
+            "model": LLM.model,
+            "stream": False,
+            "options": {"temperature": 0, "num_predict": 8, "num_ctx": DEFAULT_CTX},
+            "messages": [
+                {"role": "system", "content": (
+                    "Classify the user's request into exactly one word:\n"
+                    "- coding: writing, debugging, refactoring, reviewing code, scripts, git, or software repos\n"
+                    "- reasoning: deep analysis, research, strategy, math, architecture, or complex multi-step thinking\n"
+                    "- chat: quick questions, casual conversation, or simple tasks\n"
+                    "Reply with ONLY one word: coding, reasoning, or chat."
+                )},
+                {"role": "user", "content": user_text[:1200]},
+            ],
+        })
+        word = ((res.get("message") or {}).get("content") or "").strip().lower()
+        for label in ("coding", "reasoning", "chat"):
+            if label in word:
+                return label
+    except Exception:
+        pass
+    return "chat"
+
+
+def pick_model(
+    user_text: str,
+    default_model: str,
+    deep: bool = False,
+    *,
+    small_first: bool = True,
+) -> tuple[str, str, bool]:
+    """Return (model_name, task_label, should_offload) for a turn.
+
+    When ``small_first`` is True and the task is ``chat``, prefers a fast small model
+    (if installed and historically reliable in ``trace_logger``) before escalating.
+    """
+    cfg = routing_settings()
+    avail = installed_models()
+    if deep:
+        target = cfg["reasoning_model"]
+        if target in avail or not avail:
+            return target, "deep research", target != default_model
+        return default_model, "deep research", False
+    if not cfg["auto_route"]:
+        return default_model, "", False
+    task = classify_task(user_text)
+    if task == "coding":
+        target = cfg["coding_model"]
+        if target in avail and target != default_model:
+            return target, "coding", True
+    elif task == "reasoning":
+        target = cfg["reasoning_model"]
+        if target in avail and target != default_model:
+            return target, "reasoning", True
+    elif small_first and task == "chat":
+        # Check trace stats for a fast small model that succeeds >= 80% of the time
+        try:
+            from trace_logger import traces
+            stats = {s["model"]: s for s in traces.routing_stats("chat")}
+        except Exception:
+            stats = {}
+        for cand in ("qwen3:4b", "qwen2.5:1.5b", "qwen2.5vl:3b"):
+            if cand in avail and cand != default_model:
+                st = stats.get(cand)
+                if st is None or (st["runs"] >= 3 and st["success_rate"] >= 0.8):
+                    return cand, "fast-first", True
+    return default_model, "", False
+
+
+def _ollama(path: str, payload: dict | None = None) -> dict:
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(f"{LLM.host.rstrip('/')}{path}", data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read() or b"{}")
+
+
+def vram_used_mib() -> int:
+    """Current GPU VRAM used in MiB via nvidia-smi, or 0 if unavailable."""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        first = (r.stdout or "").strip().splitlines()[0].strip()
+        return int(float(first))
+    except Exception:
+        return 0
+
+
+def enforce_vram_budget(keep_model: str = "") -> None:
+    """Unload other Ollama models if GPU VRAM is at or above VRAM_CAP_MIB (~13.2 GB)."""
+    if vram_used_mib() < VRAM_CAP_MIB:
+        return
+    try:
+        loaded = [m.get("name", "") for m in _ollama("/api/ps").get("models", [])]
+    except Exception:
+        return
+    for name in loaded:
+        if name and name != keep_model and "embed" not in name:
+            unload(name)
+
+
+def make_room_for_research(model: str) -> None:
+    """Unload the chat models so the specialist model has the GPU to itself. Embedding models stay loaded."""
+    try:
+        loaded = [m.get("name", "") for m in _ollama("/api/ps").get("models", [])]
+    except Exception:
+        return
+    for name in loaded:
+        if name and name != model and "embed" not in name:
+            unload(name)
+
+
+def unload(model: str) -> None:
+    """Free a model's GPU memory now; Ollama reloads it on the next request that needs it."""
+    try:
+        _ollama("/api/generate", {"model": model, "keep_alive": 0})
+    except Exception:
+        pass
+
+
+def all_tools() -> list[dict]:
+    """Built-in PC + web tools plus all tools from enabled MCP servers."""
+    return TOOLS + mcp_client.manager.ollama_tools()
+
+
+def describe(name: str, args: dict) -> str:
+    """What the agent is doing, for the live status line."""
+    if name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        return f"Using {parts[1]}: {parts[2]}" if len(parts) == 3 else name
+    a = args.get("path") or args.get("folder") or args.get("source") or args.get("target") or ""
+    short = Path(a).name or a
+    site = re.sub(r"^https?://(www\.)?", "", args.get("url", ""))[:60]
+    return {
+        "list_folder": f"Looking in {short}",
+        "read_file": f"Reading {short}",
+        "write_file": f"Writing {short}",
+        "edit_file": f"Editing {short}",
+        "move_path": f"Moving {short}",
+        "delete_path": f"Deleting {short}",
+        "find_files": f"Finding {args.get('name', '')}",
+        "search_text": f"Searching files for \u201c{args.get('query', '')}\u201d",
+        "run_powershell": "Running PowerShell",
+        "open_app_or_url": f"Opening {short[:50]}",
+        "web_search": f"Searching the web for \u201c{args.get('query', '')}\u201d",
+        "read_webpage": f"Reading {site}",
+    }.get(name, name)
+
+
+def _path(raw: str) -> Path:
+    p = Path(os.path.expandvars(os.path.expanduser((raw or "").strip().strip('"'))))
+    return p if p.is_absolute() else Path.home() / p
+
+
+def _walk(root: Path, deadline: float):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        yield Path(dirpath), dirnames, filenames
+        if time.monotonic() > deadline:
+            return
+
+
+def list_folder(path: str) -> str:
+    p = _path(path)
+    if not p.is_dir():
+        return f"Not a folder: {p}"
+    rows = []
+    for e in sorted(p.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))[:300]:
+        try:
+            rows.append(f"[folder] {e.name}" if e.is_dir() else f"{e.name}  ({e.stat().st_size:,} bytes)")
+        except OSError:
+            continue
+    return f"{p}\n" + "\n".join(rows) if rows else f"{p} is empty"
+
+
+def read_file(path: str, start_line: int = 1) -> str:
+    p = _path(path)
+    if p.is_dir():
+        return list_folder(str(p))
+    if not p.is_file():
+        return f"File not found: {p}. Use find_files to locate it."
+    suffix = p.suffix.lower()
+    try:
+        if suffix == ".pdf":
+            from pypdf import PdfReader
+
+            text = "\n".join(page.extract_text() or "" for page in PdfReader(str(p)).pages)
+        elif suffix == ".docx":
+            import docx
+
+            text = "\n".join(par.text for par in docx.Document(str(p)).paragraphs)
+        else:
+            raw = p.read_bytes()[:5_000_000]
+            if b"\x00" in raw[:4096]:
+                return f"{p.name} is a binary file ({p.stat().st_size:,} bytes) and can't be read as text."
+            text = raw.decode("utf-8", errors="replace")
+    except ImportError as e:
+        return f"Can't read {suffix} files yet ({e.name} isn't installed)."
+    except OSError as e:
+        return f"Can't read {p}: {e}"
+    lines = text.splitlines()
+    start = max(1, int(start_line or 1))
+    out, size, end = [], 0, start - 1
+    for i in range(start - 1, len(lines)):
+        size += len(lines[i]) + 1
+        if size > TEXT_LIMIT:
+            break
+        out.append(lines[i])
+        end = i + 1
+    more = f"\n[lines {start}-{end} of {len(lines)}; continue with start_line={end + 1}]" if end < len(lines) else ""
+    return f"{p}\n" + "\n".join(out) + more
+
+
+def write_file(path: str, content: str) -> str:
+    from safety_gate import gate
+    p = _path(path)
+    op_id = gate.undo_mgr.snapshot("write_file", p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    if p.read_text(encoding="utf-8") != content.replace("\r\n", "\n").replace("\r", "\n"):
+        return f"Verification failed after writing {p}."
+    gate.undo_mgr.record_post_state(op_id, p)
+    return f"Verified {len(content):,} characters written to {p}."
+
+
+def edit_file(path: str, old_text: str, new_text: str) -> str:
+    from safety_gate import gate
+    p = _path(path)
+    if not p.is_file():
+        return f"File not found: {p}"
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if old_text not in text:
+        return f"Could not find the exact old_text in {p}."
+    op_id = gate.undo_mgr.snapshot("edit_file", p)
+    updated = text.replace(old_text, new_text, 1)
+    p.write_text(updated, encoding="utf-8")
+    if p.read_text(encoding="utf-8") != updated.replace("\r\n", "\n").replace("\r", "\n"):
+        return f"Verification failed after editing {p}."
+    gate.undo_mgr.record_post_state(op_id, p)
+    return f"Verified update to {p}."
+
+
+def move_path(source: str, destination: str) -> str:
+    from safety_gate import gate
+    src, dst = _path(source), _path(destination)
+    if not src.exists():
+        return f"Not found: {src}"
+    if dst.exists() or dst.is_symlink():
+        return f"Action withheld. Destination already exists: {dst}."
+    op_id = gate.undo_mgr.snapshot("move_path", src, dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    moved = Path(shutil.move(str(src), str(dst)))
+    if src.exists() or not moved.exists():
+        return f"Could not verify move from {src} to {moved}."
+    gate.undo_mgr.record_post_state(op_id, src, dst)
+    return f"Verified move from {src} to {moved}."
+
+
+def delete_path(path: str) -> str:
+    from safety_gate import gate
+    p = _path(path)
+    if not p.exists():
+        return f"Not found: {p}"
+    op_id = gate.undo_mgr.snapshot("delete_path", p)
+    if p.is_dir():
+        shutil.rmtree(p)
+    else:
+        p.unlink()
+    if p.exists() or p.is_symlink():
+        return f"Could not verify deletion of {p}."
+    gate.undo_mgr.record_post_state(op_id, p)
+    return f"Verified deletion of {p}."
+
+
+def find_files(name: str, folder: str = "") -> str:
+    root = _path(folder) if folder else Path.home()
+    pattern = name if any(c in name for c in "*?[") else f"*{name}*"
+    hits, deadline = [], time.monotonic() + 12
+    for dirpath, dirnames, filenames in _walk(root, deadline):
+        for n in dirnames + filenames:
+            if fnmatch.fnmatch(n.lower(), pattern.lower()):
+                hits.append(str(dirpath / n) + ("\\" if n in dirnames else ""))
+        if len(hits) >= 80:
+            break
+    return "\n".join(hits[:80]) if hits else f"No matches for {name} under {root}"
+
+
+def search_text(query: str, folder: str) -> str:
+    root = _path(folder)
+    needle, hits, deadline = query.lower(), [], time.monotonic() + 15
+    for dirpath, _dirs, filenames in _walk(root, deadline):
+        for n in filenames:
+            f = dirpath / n
+            try:
+                if f.stat().st_size > 2_000_000:
+                    continue
+                with f.open("r", encoding="utf-8", errors="ignore") as fh:
+                    for i, line in enumerate(fh, 1):
+                        if needle in line.lower():
+                            hits.append(f"{f}:{i}: {line.strip()[:200]}")
+                            if len(hits) >= 60:
+                                return "\n".join(hits)
+            except OSError:
+                continue
+    return "\n".join(hits) if hits else f"No matches for \u201c{query}\u201d under {root}"
+
+
+def run_powershell(command: str, cwd: str = "") -> str:
+    work_dir = _path(cwd) if cwd else Path.home()
+    if not work_dir.is_dir():
+        work_dir = Path.home()
+    try:
+        if os.name == "nt":
+            cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            cmd = ["/bin/zsh", "-c", command]
+            flags = 0
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=str(work_dir), creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return "The command took longer than 120 seconds and was stopped."
+    out = (r.stdout + ("\n" + r.stderr if r.stderr.strip() else "")).strip()
+    outcome = "Command exited successfully" if r.returncode == 0 else "Command failed"
+    return f"{outcome} (exit code {r.returncode}).\n{out[:TEXT_LIMIT]}".rstrip()
+
+
+def open_app_or_url(target: str) -> str:
+    t = (target or "").strip()
+    if not t:
+        return "Nothing to open."
+    if os.name == "nt":
+        os.startfile(t)
+    elif os.uname().sysname == "Darwin":
+        subprocess.Popen(["open", t])
+    else:
+        subprocess.Popen(["xdg-open", t])
+    return f"Opened {t}."
+
+
+def _client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(verify=ssl.create_default_context(),
+                             headers={"User-Agent": howto.UA, "Accept-Language": "en-US,en;q=0.8"},
+                             follow_redirects=True, timeout=httpx.Timeout(12.0, connect=6.0))
+
+
+def web_search(query: str) -> str:
+    async def go() -> str:
+        async with _client() as c:
+            urls, snippets = await howto._search(c, query)
+        return (snippets + "\n\nLinks:\n" + "\n".join(urls[:8])) if urls else "No results."
+
+    return asyncio.run(go())
+
+
+def read_webpage(url: str) -> str:
+    async def go() -> str:
+        async with _client() as c:
+            r = await c.get(url)
+        if r.status_code != 200:
+            return f"The page answered with HTTP {r.status_code}."
+        kind = r.headers.get("content-type", "").lower()
+        if "pdf" in kind or url.lower().split("?")[0].endswith(".pdf"):
+            import io
+
+            from pypdf import PdfReader
+
+            pdf = PdfReader(io.BytesIO(r.content))
+            return "\n".join(page.extract_text() or "" for page in pdf.pages)[:TEXT_LIMIT] or "The PDF has no readable text."
+        if "html" not in kind:
+            if kind.startswith("text/") or "json" in kind or "xml" in kind:
+                return r.text[:TEXT_LIMIT]
+            return f"The page is a {kind or 'binary'} file, not readable text."
+        title = re.search(r"(?is)<title[^>]*>(.*?)</title>", r.text)
+        head = html.unescape(title.group(1)).strip() + "\n" if title else ""
+        return (head + howto._text(r.text[:1_500_000]))[:TEXT_LIMIT] or "The page has no readable text."
+
+    return asyncio.run(go())
+
+
+def audit_website(path: str) -> str:
+    from web_builder import audit_frontend_slop
+    return json.dumps(audit_frontend_slop(_path(path)), indent=2)
+
+
+def verify_backend(path: str) -> str:
+    from web_builder import verify_backend as _vb
+    return json.dumps(_vb(_path(path)), indent=2)
+
+
+def plan_fullstack_app(goal: str, path: str) -> str:
+    from web_builder import start_build_session
+    return json.dumps(start_build_session(goal, _path(path)), indent=2)
+
+
+def build_comment(session_id: str, comment: str) -> str:
+    from web_builder import add_build_comment
+    return json.dumps(add_build_comment(session_id, comment), indent=2)
+
+
+def check_build_iteration(session_id: str, addressed_comment_ids: list[str] | None = None) -> str:
+    from web_builder import evaluate_build_iteration
+    return json.dumps(evaluate_build_iteration(session_id, addressed_comment_ids), indent=2)
+
+
+_RUN = {
+    "list_folder": list_folder, "read_file": read_file, "write_file": write_file, "edit_file": edit_file,
+    "move_path": move_path, "delete_path": delete_path, "find_files": find_files, "search_text": search_text,
+    "run_powershell": run_powershell, "open_app_or_url": open_app_or_url,
+    "web_search": web_search, "read_webpage": read_webpage,
+    "audit_website": audit_website, "verify_backend": verify_backend,
+    "plan_fullstack_app": plan_fullstack_app, "build_comment": build_comment,
+    "check_build_iteration": check_build_iteration,
+}
+
+
+_READ_ONLY = frozenset({
+    "list_folder", "read_file", "find_files", "search_text", "web_search", "read_webpage",
+    "open_app_or_url", "audit_website", "verify_backend", "plan_fullstack_app", "check_build_iteration",
+})
+def needs_approval(name: str, args: dict) -> str:
+    """Only explicitly registered read-only tools may run unattended."""
+    if name in _READ_ONLY:
+        return ""
+    return f"Confirm {name}:\n{json.dumps(args or {}, ensure_ascii=False, indent=2)}"
+
+
+def run(
+    name: str,
+    args: dict,
+    *,
+    approve=None,
+    user_text: str = "",
+    provenance=None,
+    idempotency_key: str | None = None,
+    turn_id: str = "",
+) -> str:
+    from safety_gate import Provenance, classify_risk, gate, verify_tool_result
+
+    if not isinstance(args, dict):
+        return f"Bad arguments for {name}: expected an object."
+
+    prov = provenance if provenance is not None else Provenance.TRUSTED_USER
+    tier = classify_risk(name, args)
+    t0 = time.perf_counter()
+    action = needs_approval(name, args)
+    if action and approve is None:
+        return "Action withheld. User approval is required."
+
+    cached = gate.check_duplicate(name, args, idempotency_key=idempotency_key)
+    if cached is not None:
+        gate.store.log_run(
+            turn_id=turn_id, tool=name, args=args, risk_tier=tier,
+            decision="cached_receipt", approved_by="receipt_store",
+            status="cached", verified=True, duration_ms=0.0, result_preview=cached,
+        )
+        return cached
+
+    # Use unified SafetyGate for every tool call (including MCP and file mutations)
+    allowed, reason, approved_by = gate.authorize_sync(
+        name,
+        args,
+        user_text=user_text or ("approved" if approve is not None else ""),
+        provenance=prov,
+        approve_cb=approve if action else None,
+        source="workspace",
+    )
+    if not allowed:
+        gate.store.log_run(
+            turn_id=turn_id, tool=name, args=args, risk_tier=tier,
+            decision="blocked", approved_by=approved_by,
+            status="blocked", verified=False, duration_ms=(time.perf_counter() - t0) * 1000,
+            result_preview=reason,
+        )
+        return reason
+
+    if name.startswith("mcp__"):
+        out = mcp_client.manager.call_tool(name, args or {}, user_text=user_text, _via_gate=True)
+    else:
+        fn = _RUN.get(name)
+        if fn is None:
+            return f"Unknown tool {name}."
+        try:
+            out = fn(**{k: v for k, v in (args or {}).items() if v not in (None, "")})
+        except TypeError as e:
+            out = f"Bad arguments for {name}: {e}"
+        except Exception as e:
+            out = f"{name} failed: {e}"
+
+    # CaMeL taint tagging for untrusted file/web outputs
+    if name == "read_file":
+        gate.camel.scan_untrusted(out, Provenance.UNTRUSTED_FILE, str(args.get("path", "")))
+    elif name in ("web_search", "read_webpage"):
+        gate.camel.scan_untrusted(out, Provenance.UNTRUSTED_WEB, str(args.get("url") or args.get("query") or ""))
+
+    verified, _vmsg = verify_tool_result(name, args, out)
+    if verified:
+        gate.record_receipt(name, args, out, idempotency_key=idempotency_key)
+    gate.store.log_run(
+        turn_id=turn_id, tool=name, args=args, risk_tier=tier,
+        decision="allowed", approved_by=approved_by,
+        status="ok" if verified else "unverified", verified=verified,
+        duration_ms=(time.perf_counter() - t0) * 1000, result_preview=out,
+    )
+    return out

@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 from config import AUDIO, VOICE
-from core import Status, bus, settings, setup_logging
+from core import Status, bus, settings, setup_logging, wake_phrase
 
 log = logging.getLogger("jarvis.hud")
 
@@ -56,28 +56,31 @@ STARTUP_TEXT = (
 
 ICON_FONT = "Segoe Fluent Icons"
 GLYPHS = {"mic": "\ue720", "camera": "\ue722", "screen": "\ue7f4", "voice": "\ue767", "stop": "\ue71a",
-          "collapse": "\ue70d", "expand": "\ue70e", "close": "\ue711", "send": "\ue724"}
+          "collapse": "\ue70d", "expand": "\ue70e", "close": "\ue711", "send": "\ue724", "workspace": "\ue74c"}
 
 CSS = """
-QWidget { color: #e8edf5; font-family: 'Segoe UI'; font-size: 10pt; }
-QLabel#title { font-weight: 700; font-size: 11pt; letter-spacing: 2px; }
-QLabel#status { color: #9fb0c8; }
-QLabel#muted { color: #7f8ca3; font-size: 9pt; }
-QLabel#you { color: #b9c6da; }
-QLabel#reply { color: #ffffff; }
-QLabel#ticker { color: #a7b8ff; font-size: 9pt; }
-QLabel#hint { color: #ffd479; font-size: 9pt; }
-QLabel#preview { background: #05070b; border-radius: 8px; }
-QLineEdit { background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.10); border-radius: 8px; padding: 6px 8px; }
-QLineEdit:focus { border-color: #4cc9ff; }
-QPushButton { background: transparent; border: none; border-radius: 8px; padding: 0; }
-QPushButton:hover { background: rgba(255,255,255,0.10); }
-QPushButton#seg { font-size: 8pt; padding: 2px 8px; color: #9fb0c8; }
-QPushButton#seg:checked { background: rgba(76,201,255,0.22); color: #ffffff; }
+QWidget { color: #F5F5F5; font-family: 'Segoe UI Variable Text', 'Segoe UI'; font-size: 10pt; }
+QLabel#title { font-family: 'Segoe UI Variable Display', 'Segoe UI'; font-weight: 600; font-size: 11.5pt; letter-spacing: 0.5px; }
+QLabel#status { color: rgba(245,245,245,0.58); font-size: 9pt; }
+QLabel#muted { color: rgba(245,245,245,0.48); font-size: 9pt; }
+QLabel#you { color: rgba(245,245,245,0.68); }
+QLabel#reply { color: #FFFFFF; }
+QLabel#ticker { color: rgba(245,245,245,0.55); font-size: 9pt; }
+QLabel#hint { color: #FFD60A; font-size: 9pt; }
+QLabel#preview { background: #0B0B0C; border: 1px solid rgba(245,245,245,0.08); border-radius: 12px; }
+QLineEdit {
+    background: #1C1C1E; color: #F5F5F5; border: 1px solid rgba(245,245,245,0.10);
+    border-radius: 14px; padding: 7px 12px; selection-background-color: #0A84FF;
+}
+QLineEdit:focus { border-color: #0A84FF; }
+QPushButton { background: transparent; border: none; border-radius: 10px; padding: 0; }
+QPushButton:hover { background: rgba(245,245,245,0.08); }
+QPushButton#seg { font-size: 8.5pt; padding: 3px 10px; color: rgba(245,245,245,0.58); border-radius: 8px; }
+QPushButton#seg:checked { background: rgba(245,245,245,0.12); color: #FFFFFF; }
 QScrollArea { background: transparent; border: none; }
 QScrollBar:vertical { width: 6px; background: transparent; }
-QScrollBar::handle:vertical { background: rgba(255,255,255,0.2); border-radius: 3px; }
-QToolTip { color: #e8edf5; background: #1b2230; border: 1px solid #2f3a4f; }
+QScrollBar::handle:vertical { background: rgba(245,245,245,0.18); border-radius: 3px; }
+QToolTip { color: #F5F5F5; background: #2C2C2E; border: 1px solid rgba(245,245,245,0.12); border-radius: 6px; padding: 4px 8px; }
 """
 
 
@@ -86,28 +89,79 @@ class Bridge(QObject):
     hotkey = pyqtSignal(int)
 
 
-HK_PANEL, HK_MIC, HK_TALK, HK_STOP = 1, 2, 3, 4
-HOTKEYS = {HK_PANEL: ord("J"), HK_MIC: ord("M"), HK_TALK: 0x20, HK_STOP: ord("X")}  # all Ctrl+Alt+<key>
+HK_PANEL, HK_MIC, HK_TALK, HK_STOP, HK_STEALTH, HK_QUICK_ASK = 1, 2, 3, 4, 5, 6
+HOTKEYS = {HK_PANEL: ord("J"), HK_MIC: ord("M"), HK_TALK: 0x20, HK_STOP: ord("X"), HK_STEALTH: ord("H"), HK_QUICK_ASK: ord("K")}
 
 
 def start_hotkeys(bridge: Bridge) -> None:
-    """Global Ctrl+Alt hotkeys via RegisterHotKey on a dedicated message-loop thread."""
+    """Global hotkeys via RegisterHotKey on a dedicated message-loop thread, backed by shortcuts.py."""
     import ctypes
     import threading
     from ctypes import wintypes
+    from shortcuts import load_shortcuts, parse_hotkey
 
     def loop() -> None:
         user32 = ctypes.windll.user32
-        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, WM_HOTKEY = 0x1, 0x2, 0x4000, 0x0312
-        for hid, vk in HOTKEYS.items():
-            if not user32.RegisterHotKey(None, hid, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, vk):
-                log.warning("hotkey Ctrl+Alt+%s is taken by another app", chr(vk) if vk != 0x20 else "Space")
+        for entry in load_shortcuts().values():
+            hid = int(entry["id"])
+            combo = str(entry["combo"])
+            try:
+                mods, vk = parse_hotkey(combo)
+                if not user32.RegisterHotKey(None, hid, mods, vk):
+                    log.warning("hotkey %s is taken by another app", combo)
+            except Exception as e:
+                log.warning("invalid hotkey %s: %s", combo, e)
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            if msg.message == WM_HOTKEY:
+            if msg.message == 0x0312:  # WM_HOTKEY
                 bridge.hotkey.emit(int(msg.wParam))
 
     threading.Thread(target=loop, name="hotkeys", daemon=True).start()
+
+
+def _jarvis_character() -> tuple[str, str]:
+    """JARVIS's character identity and colour, as chosen in the Buddy app."""
+    import json
+
+    from config import DATA_DIR
+
+    try:
+        bots = json.loads((DATA_DIR / "workspace_bots.json").read_text(encoding="utf-8"))
+        bot = next(b for b in bots if b.get("id") == "jarvis-main")
+        return bot.get("look") or bot["id"], bot.get("color") or "#3B82F6"
+    except Exception:
+        return "jarvis-main", "#3B82F6"
+
+
+def make_hud_character():
+    from mascot import Mascot
+
+    class HudCharacter(Mascot):
+        """JARVIS's character in the HUD header; status colour is ignored, pulse means working."""
+
+        def __init__(self) -> None:
+            identity, color = _jarvis_character()
+            super().__init__(identity, color, 26)
+
+        @property
+        def color(self):
+            return QColor(self.body_color)
+
+        @color.setter
+        def color(self, _value) -> None:
+            pass
+
+        @property
+        def pulse(self) -> bool:
+            return self.force_working
+
+        @pulse.setter
+        def pulse(self, on: bool) -> None:
+            if on != self.force_working:
+                self.identity, self.body_color = _jarvis_character()
+            self.force_working = on
+
+    return HudCharacter()
 
 
 class Orb(QWidget):
@@ -170,12 +224,12 @@ class IconToggle(QPushButton):
             p.fillRect(self.rect(), QColor(255, 80, 80, 40))
 
 
-def exclude_from_capture(widget: QWidget) -> None:
-    """Hide a window from screenshots (JARVIS's own vision included); it stays visible on the monitor."""
-    import ctypes
+def exclude_from_capture(widget: QWidget, excluded: bool = True) -> None:
+    """Hide or show a window to screen recorders (JARVIS's own vision included); stays visible on monitor."""
+    from platform_utils import set_window_capture_excluded
 
     try:
-        ctypes.windll.user32.SetWindowDisplayAffinity(int(widget.winId()), 0x11)  # WDA_EXCLUDEFROMCAPTURE
+        set_window_capture_excluded(int(widget.winId()), excluded)
     except Exception:
         pass
 
@@ -237,7 +291,7 @@ class GhostCursor(QWidget):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.update)
         self._hide_timer = QTimer(self, singleShot=True)
-        self._hide_timer.timeout.connect(self.hide)
+        self._hide_timer.timeout.connect(lambda: (self._timer.stop(), self.hide()))
 
     @staticmethod
     def _to_logical(px: int, py: int):
@@ -435,11 +489,13 @@ class Hud(QWidget):
 
         header = QHBoxLayout()
         header.setSpacing(6)
-        self.orb = Orb()
+        self.orb = make_hud_character()
         title = QLabel("JARVIS")
         title.setObjectName("title")
         self.status_lbl = QLabel("Starting up")
         self.status_lbl.setObjectName("status")
+        self.btn_workspace = IconToggle(GLYPHS["workspace"], "Open BuddyAI Workspace (Bots, Computers, Routines, Apps, Pages)", toggle=False, size=26)
+        self.btn_workspace.clicked.connect(self.open_workspace_window)
         self.btn_collapse = IconToggle(GLYPHS["collapse"], "Collapse / expand", toggle=False, size=26)
         self.btn_collapse.clicked.connect(self.toggle_collapsed)
         self.btn_close = IconToggle(GLYPHS["close"], "Hide (keeps running in the tray; Ctrl+Alt+J to reopen)", toggle=False, size=26)
@@ -447,6 +503,7 @@ class Hud(QWidget):
         header.addWidget(self.orb)
         header.addWidget(title)
         header.addWidget(self.status_lbl, 1)
+        header.addWidget(self.btn_workspace)
         header.addWidget(self.btn_collapse)
         header.addWidget(self.btn_close)
         outer.addLayout(header)
@@ -522,15 +579,33 @@ class Hud(QWidget):
         self.hint.hide()
         body.addWidget(self.hint)
 
-        row = QHBoxLayout()
+        from workspace_ui import CircleButton
+
+        pill = QWidget()
+        pill.setObjectName("hudComposer")
+        pill.setStyleSheet(
+            "QWidget#hudComposer{background:#1A1A1A;border:1px solid rgba(245,245,245,0.10);border-radius:20px;}"
+            "QLineEdit{background:transparent;border:none;padding:4px 2px;}"
+        )
+        row = QHBoxLayout(pill)
+        row.setContentsMargins(6, 4, 4, 4)
+        row.setSpacing(4)
+        self.btn_hud_plus = CircleButton("plus", "Open Buddy", 30)
+        self.btn_hud_plus.clicked.connect(self.open_workspace_window)
+        row.addWidget(self.btn_hud_plus)
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Type to JARVIS and press Enter")
+        self.input.setPlaceholderText("Message JARVIS")
         self.input.returnPressed.connect(self._send_text)
+        self.input.textChanged.connect(lambda _t: self._sync_hud_primary())
         row.addWidget(self.input, 1)
-        send = IconToggle(GLYPHS["send"], "Send", toggle=False, size=30)
-        send.clicked.connect(self._send_text)
-        row.addWidget(send)
-        body.addLayout(row)
+        hud_mic = IconToggle(GLYPHS["mic"], "Talk (push to talk)", toggle=False, size=30)
+        hud_mic.clicked.connect(lambda: self.jarvis and self.jarvis.push_to_talk())
+        row.addWidget(hud_mic)
+        self.btn_hud_primary = CircleButton("voice", "Start voice chat", 30)
+        self.btn_hud_primary.clicked.connect(self._hud_primary)
+        row.addWidget(self.btn_hud_primary)
+        body.addWidget(pill)
+        self._sync_hud_primary()
         outer.addWidget(self.body)
 
         self.jobs_panel = JobsPanel(lambda job_id: self.jarvis and self.jarvis.stop_job(job_id))
@@ -559,11 +634,14 @@ class Hud(QWidget):
             f"Wake word mode: '{WAKE_LABEL}' required. Click for open mic (always listening)."
         )
         self.btn_talk = QPushButton("Talk")
-        self.btn_talk.setFixedSize(46, 34)
+        self.btn_talk.setFixedSize(48, 30)
         self.btn_talk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_talk.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_talk.setToolTip("Talk now (no wake word needed)")
-        self.btn_talk.setStyleSheet("QPushButton{font-size:8pt;font-weight:600;color:#4cc9ff;border:1px solid rgba(76,201,255,0.5);}")
+        self.btn_talk.setStyleSheet(
+            "QPushButton{font-size:8.5pt;font-weight:600;color:#121212;background:#F5F5F5;border-radius:15px;}"
+            "QPushButton:hover{background:#DBDBDB;}"
+        )
         self.btn_stop = IconToggle(GLYPHS["stop"], "Stop speaking / cancel", toggle=False)
         self.btn_stop.danger = True
 
@@ -593,10 +671,10 @@ class Hud(QWidget):
         self.btn_screen.setChecked(settings.screen_enabled)
         self.btn_voice.setChecked(settings.tts_enabled)
         self.btn_wake.setChecked(settings.wake_word_required)
-        self.btn_wake.setText("Wake" if settings.wake_word_required else "Open")
+        self.btn_wake.setText("Wake" if settings.wake_word_required else "Voice")
         self.btn_wake.setStyleSheet(
-            "QPushButton{font-size:8pt;font-weight:600;color:%s;border:1px solid %s;}"
-            % (("#9fb0c8", "rgba(255,255,255,0.15)") if settings.wake_word_required else ("#36e07a", "#36e07a"))
+            "QPushButton{font-size:8.5pt;font-weight:600;border-radius:15px;color:%s;background:%s;}"
+            % (("rgba(245,245,245,0.7)", "rgba(245,245,245,0.08)") if settings.wake_word_required else ("#0B0B0C", "#30D158"))
         )
         for k, b in self.seg_btns.items():
             b.setChecked(settings.preview == k)
@@ -629,14 +707,9 @@ class Hud(QWidget):
     def paintEvent(self, _) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setBrush(QColor(14, 18, 27, 236))
-        p.setPen(QPen(QColor(255, 255, 255, 30), 1))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
-        color, _ = STATUS_STYLE.get(self.status, STATUS_STYLE[Status.IDLE])
-        accent = QColor(color)
-        accent.setAlpha(160)
-        p.setPen(QPen(accent, 2))
-        p.drawLine(18, 1, self.width() - 18, 1)
+        p.setBrush(QColor(20, 20, 22, 242))
+        p.setPen(QPen(QColor(245, 245, 245, 26), 1))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
 
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.MouseButton.LeftButton:
@@ -686,6 +759,7 @@ class Hud(QWidget):
         self.tray.setToolTip("JARVIS \u2013 starting")
         menu = QMenu()
         menu.addAction("Show panel\tCtrl+Alt+J", self.toggle_visible)
+        menu.addAction("Open Workspace Command Center", self.open_workspace_window)
         menu.addAction("Talk now\tCtrl+Alt+Space", lambda: self.jarvis and self.jarvis.push_to_talk())
         menu.addAction("Stop (speech or task)\tCtrl+Alt+X", lambda: self.jarvis and self.jarvis.stop())
         jobs_menu = menu.addMenu("Agent jobs")
@@ -699,10 +773,12 @@ class Hud(QWidget):
         self.tray_toggles: dict[str, QAction] = {}
         for key, label in (
             ("mic_enabled", "Microphone\tCtrl+Alt+M"), ("camera_enabled", "Camera"), ("screen_enabled", "Screen awareness"),
-            ("tts_enabled", "Spoken replies"), ("wake_word_required", f"Require \u201c{WAKE_LABEL}\u201d"), ("sfx_enabled", "Sound effects"),
+            ("tts_enabled", "Spoken replies"), ("wake_word_required", f"Require \u201c{wake_phrase()}\u201d"), ("sfx_enabled", "Sound effects"),
             ("agents_watch", "Watch agents work (tiled windows, own cursors)"),
             ("agent_browser_visible", "Show agent browser (to sign in to Gmail etc.)"),
             ("light_enabled", "Govee light shows JARVIS status"), ("light_screen_sync", "Govee light follows screen when idle"),
+            ("hide_from_capture", "Hide from screen recorders"),
+            ("shortcuts_enabled", "Enable global keyboard shortcuts"),
         ):
             act = QAction(label, menu, checkable=True)
             act.triggered.connect(lambda c, k=key: settings.set(k, c))
@@ -725,6 +801,7 @@ class Hud(QWidget):
             lambda r: self.toggle_visible() if r == QSystemTrayIcon.ActivationReason.Trigger else None
         )
         self.tray.show()
+        bus.on("setting:hide_from_capture", lambda v: QTimer.singleShot(0, lambda: self._apply_capture_privacy(bool(v))))
 
     def _fill_jobs_menu(self, m: QMenu) -> None:
         m.clear()
@@ -763,6 +840,16 @@ class Hud(QWidget):
         os.makedirs(path, exist_ok=True)
         os.startfile(path)
 
+    def open_workspace_window(self) -> None:
+        if not hasattr(self, "_workspace_win") or self._workspace_win is None:
+            from workspace_ui import WorkspaceWindow
+            self._workspace_win = WorkspaceWindow(self.jarvis)
+        else:
+            self._workspace_win.set_jarvis(self.jarvis)
+        self._workspace_win.show()
+        self._workspace_win.raise_()
+        self._workspace_win.activateWindow()
+
     def _show_phone_chat_url(self) -> None:
         """Copy phone-chat URL + token hint to clipboard and show a tray balloon."""
         try:
@@ -790,7 +877,12 @@ class Hud(QWidget):
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
-        exclude_from_capture(self)  # keep the panel out of JARVIS's own screenshots
+        exclude_from_capture(self, bool(settings.hide_from_capture))
+
+    def _apply_capture_privacy(self, excluded: bool) -> None:
+        for w in QApplication.topLevelWidgets():
+            if w.isWindow():
+                exclude_from_capture(w, bool(excluded))
 
     def _apply_visibility(self) -> None:
         if settings.hud_visible and not self.isVisible():
@@ -800,6 +892,8 @@ class Hud(QWidget):
             self.hide()
 
     def on_hotkey(self, hid: int) -> None:
+        if not settings.shortcuts_enabled:
+            return
         if hid == HK_PANEL:
             self.toggle_visible()
         elif hid == HK_MIC:
@@ -808,6 +902,12 @@ class Hud(QWidget):
             self.jarvis.push_to_talk()
         elif hid == HK_STOP and self.jarvis:
             self.jarvis.stop()
+        elif hid == HK_STEALTH:
+            settings.set("hide_from_capture", not settings.hide_from_capture)
+        elif hid == HK_QUICK_ASK:
+            settings.set("hud_visible", True)
+            self.activateWindow()
+            self.input.setFocus()
 
     def quit(self) -> None:
         if self.jarvis:
@@ -822,9 +922,40 @@ class Hud(QWidget):
             self.input.clear()
             self.jarvis.send_text(text)
 
+    def _sync_hud_primary(self) -> None:
+        from mascot import bubble_color
+
+        _identity, color = _jarvis_character()
+        voice_on = settings.mic_enabled and not settings.wake_word_required
+        if self.input.text().strip():
+            self.btn_hud_primary.set_kind("send", bubble_color(color))
+            self.btn_hud_primary.set_live(False)
+            self.btn_hud_primary.setToolTip("Send")
+        else:
+            self.btn_hud_primary.set_kind("voice", bubble_color(color))
+            self.btn_hud_primary.set_live(voice_on)
+            self.btn_hud_primary.setToolTip("End voice chat" if voice_on else "Start voice chat")
+
+    def _hud_primary(self) -> None:
+        if self.input.text().strip():
+            self._send_text()
+            return
+        voice_on = settings.mic_enabled and not settings.wake_word_required
+        if voice_on:
+            settings.set("wake_word_required", True)
+            if self.jarvis:
+                self.jarvis.stop()
+        else:
+            settings.set("mic_enabled", True)
+            settings.set("tts_enabled", True)
+            settings.set("wake_word_required", False)
+            if self.jarvis:
+                self.jarvis.push_to_talk()
+
     def _refresh_status(self, detail: str = "") -> None:
         color, label = STATUS_STYLE.get(self.status, STATUS_STYLE[Status.IDLE])
         if self.status == Status.IDLE:
+            label = f'Say “{wake_phrase()}”'
             if not settings.mic_enabled:
                 label = "Mic muted \u2013 type below"
             elif not settings.wake_word_required:
@@ -843,6 +974,7 @@ class Hud(QWidget):
         elif name == "settings":
             self._apply_settings()
             self._apply_visibility()
+            self._sync_hud_primary()
         elif name == "boot":
             self.boot_lbl.setText(payload)
             self.tray.setToolTip(f"JARVIS \u2013 {payload}")
@@ -995,10 +1127,42 @@ class Hud(QWidget):
         )
 
 
+INSTANCE_NAME = "BuddyAI-JARVIS"
+
+
+def ensure_ollama() -> None:
+    import subprocess
+    import urllib.request
+
+    from config import LLM
+
+    try:
+        urllib.request.urlopen(f"{LLM.host.rstrip('/')}/api/tags", timeout=1).close()
+    except Exception:
+        try:
+            subprocess.Popen(["ollama", "serve"], creationflags=subprocess.CREATE_NO_WINDOW,
+                             env={**os.environ, "OLLAMA_CONTEXT_LENGTH": os.environ.get("OLLAMA_CONTEXT_LENGTH", str(LLM.num_ctx))})
+        except Exception as e:
+            log.warning("could not start Ollama: %s", e)
+
+
 def main() -> int:
     setup_logging()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    want_workspace = "--workspace" in sys.argv
+
+    from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+
+    probe = QLocalSocket()
+    probe.connectToServer(INSTANCE_NAME)
+    if probe.waitForConnected(300):  # already running: ask that instance to show itself
+        probe.write(b"workspace" if want_workspace else b"hud")
+        probe.flush()
+        probe.waitForBytesWritten(300)
+        return 0
+    ensure_ollama()
+
     global ICON_FONT
     families = set(QFontDatabase.families())
     if ICON_FONT not in families:
@@ -1014,6 +1178,25 @@ def main() -> int:
     jarvis = Jarvis()
     hud.jarvis = jarvis
     jarvis.start()
+
+    def on_instance_message() -> None:
+        conn = server.nextPendingConnection()
+        if conn is None:
+            return
+        conn.waitForReadyRead(300)
+        if bytes(conn.readAll()) == b"workspace":
+            hud.open_workspace_window()
+        else:
+            hud.show()
+            hud.raise_()
+        conn.disconnectFromServer()
+
+    server = QLocalServer(app)
+    QLocalServer.removeServer(INSTANCE_NAME)
+    server.listen(INSTANCE_NAME)
+    server.newConnection.connect(on_instance_message)
+    if want_workspace:
+        hud.open_workspace_window()
     log.info("HUD up; booting models in the background")
     code = app.exec()
     jarvis.shutdown()

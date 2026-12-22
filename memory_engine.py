@@ -22,9 +22,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from config import MEMORY
+from config import DATA_DIR, MEMORY
 from core import bus
 from ollama_client import OllamaClient
+
+USER_MD_PATH = DATA_DIR / "USER.md"
+MEMORY_MD_PATH = DATA_DIR / "MEMORY.md"
 
 log = logging.getLogger("jarvis.memory")
 
@@ -174,6 +177,7 @@ class MemoryEngine:
         self.client = client
         self.db = sqlite3.connect(MEMORY.db_path, check_same_thread=False)
         self.db.executescript(SCHEMA)
+        self._fts_enabled = self._init_fts()
         self.lock = threading.RLock()
         self._fact_ids = np.zeros(0, dtype=np.int64)
         self._fact_mat = np.zeros((0, 0), dtype=np.float32)
@@ -306,6 +310,93 @@ class MemoryEngine:
         hits.sort(key=lambda h: -h.score)
         return hits[:k]
 
+    def _init_fts(self) -> bool:
+        try:
+            self.db.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS session_fts "
+                "USING fts5(session_id, role, content, workspace, created_at UNINDEXED)"
+            )
+            self.db.commit()
+            return True
+        except Exception as e:
+            log.warning("FTS5 unavailable, falling back to LIKE search: %s", e)
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS session_turns ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, "
+                "content TEXT, workspace TEXT, created_at REAL)"
+            )
+            self.db.commit()
+            return False
+
+    def add_session_turn(self, session_id: str, role: str, content: str, workspace: str = "") -> None:
+        text = (content or "").strip()
+        if not text:
+            return
+        now = time.time()
+        with self.lock:
+            if self._fts_enabled:
+                self.db.execute(
+                    "INSERT INTO session_fts (session_id, role, content, workspace, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (session_id, role, text, workspace, str(now)),
+                )
+            else:
+                self.db.execute(
+                    "INSERT INTO session_turns (session_id, role, content, workspace, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (session_id, role, text, workspace, now),
+                )
+            self.db.commit()
+
+    def search_fts(self, query: str, limit: int = 8) -> list[dict]:
+        """Full-text search across past session turns (Hermes-style FTS5)."""
+        terms = re.findall(r"[a-zA-Z0-9_]{2,}", query or "")
+        if not terms:
+            return []
+        with self.lock:
+            if self._fts_enabled:
+                fts_q = " OR ".join(f'"{t}"' for t in terms[:8])
+                rows = self.db.execute(
+                    "SELECT session_id, role, content, workspace, created_at, bm25(session_fts) AS rank "
+                    "FROM session_fts WHERE session_fts MATCH ? ORDER BY rank LIMIT ?",
+                    (fts_q, limit),
+                ).fetchall()
+                return [
+                    {"session_id": r[0], "role": r[1], "content": r[2], "workspace": r[3], "created_at": float(r[4] or 0)}
+                    for r in rows
+                ]
+            like_q = f"%{terms[0]}%"
+            rows = self.db.execute(
+                "SELECT session_id, role, content, workspace, created_at "
+                "FROM session_turns WHERE content LIKE ? ORDER BY created_at DESC LIMIT ?",
+                (like_q, limit),
+            ).fetchall()
+            return [
+                {"session_id": r[0], "role": r[1], "content": r[2], "workspace": r[3], "created_at": float(r[4] or 0)}
+                for r in rows
+            ]
+
+    def sync_markdown_profiles(self) -> None:
+        """Write/update human-readable USER.md and MEMORY.md from durable facts."""
+        facts = self.known_facts(limit=60)
+        profile_cats = {"profile", "preference", "hardware"}
+        user_lines = [f"- {fact}" for _id, cat, fact in facts if cat in profile_cats]
+        mem_lines = [f"- [{cat}] {fact}" for _id, cat, fact in facts if cat not in profile_cats]
+
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        user_md = "# User Profile\n\n" + ("\n".join(user_lines) if user_lines else "- (No profile facts recorded yet)") + "\n"
+        mem_md = "# Long-Term Memory\n\n" + ("\n".join(mem_lines) if mem_lines else "- (No project/workflow facts recorded yet)") + "\n"
+        USER_MD_PATH.write_text(user_md, encoding="utf-8")
+        MEMORY_MD_PATH.write_text(mem_md, encoding="utf-8")
+
+    def read_user_profile(self, max_chars: int = 1200) -> str:
+        """Return USER.md + MEMORY.md summary for prompt context."""
+        parts = []
+        for label, path in (("USER.md", USER_MD_PATH), ("MEMORY.md", MEMORY_MD_PATH)):
+            if path.is_file():
+                txt = path.read_text(encoding="utf-8", errors="ignore").strip()
+                if txt:
+                    parts.append(f"[{label}]\n{txt[:max_chars // 2]}")
+        return "\n\n".join(parts)
+
     def known_facts(self, limit: int = 40) -> list[tuple[int, str, str]]:
         with self.lock:
             return self.db.execute(
@@ -320,6 +411,8 @@ class MemoryEngine:
 
     # ------------------------------------------------------- background learner
     def queue_turn(self, user: str, assistant: str, workspace: str) -> None:
+        self.add_session_turn("default", "user", user, workspace)
+        self.add_session_turn("default", "assistant", assistant, workspace)
         if self._queue is not None:
             self._queue.put_nowait((user, assistant, workspace))
 

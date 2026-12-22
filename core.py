@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from logging.handlers import RotatingFileHandler
 from typing import Any, Callable
 
-from config import DATA_DIR, LOG_DIR
+from config import AUDIO, DATA_DIR, LOG_DIR
 
 log = logging.getLogger("jarvis")
 
@@ -74,6 +74,7 @@ class Settings:
     screen_enabled: bool = True
     tts_enabled: bool = True
     wake_word_required: bool = True
+    wake_phrase: str = ""
     sfx_enabled: bool = True
     voice: str = "butcher"        # assets/voices/<voice>.wav
     agent_browser_visible: bool = False  # on = show the agents' browser (to sign in); off = agents run invisibly
@@ -81,6 +82,8 @@ class Settings:
     light_enabled: bool = True     # Govee bulb shows listening/thinking/speaking, synced to the voice
     light_screen_sync: bool = False  # while idle the bulb follows the screen's colours
     preview: str = "off"          # off | camera | screen
+    hide_from_capture: bool = False  # hide BuddyAI windows from screen recorders (OBS/Zoom/Teams/screenshots)
+    shortcuts_enabled: bool = True   # global & in-app keyboard shortcuts
     hud_visible: bool = False     # runs in the tray; Ctrl+Alt+J shows the panel
     hud_collapsed: bool = False
     hud_x: int = -1
@@ -121,6 +124,10 @@ class SettingsStore:
 
 
 settings = SettingsStore()
+
+
+def wake_phrase() -> str:
+    return getattr(settings, "wake_phrase", "") or AUDIO.wake_word
 
 
 class RuntimeState:

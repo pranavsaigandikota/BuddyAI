@@ -26,13 +26,17 @@ import numpy as np
 import sounddevice as sd
 
 from config import AUDIO, VOICE
-from core import Status, bus, settings, state
+from core import Status, bus, settings, state, wake_phrase
 
 log = logging.getLogger("jarvis.audio")
 
-_WAKE = r"[\s,]+".join(re.escape(word) for word in AUDIO.wake_word.split())
-# Allow punctuation between wake-phrase words, e.g. "Hey, Jarvis".
-WAKE_PREFIX = re.compile(rf"^\s*((hey|hi|ok|okay|yo)[\s,]+)?{_WAKE}\b[\s,.!?:;-]*", re.I)
+def wake_pattern(phrase: str):
+    pattern = r"[\s,]+".join(re.escape(word) for word in phrase.split())
+    greeting = r"(?:(?:hey|hi|ok|okay|yo)[\s,]+)?" if len(phrase.split()) == 1 else ""
+    return re.compile(rf"^\s*{greeting}{pattern}\b[\s,.!?:;-]*", re.I)
+
+
+WAKE_PREFIX = wake_pattern(AUDIO.wake_word)
 PHRASE_WAKE = (AUDIO.wake_model or "phrase").strip().lower() in {"", "phrase", "stt"}
 HALLUCINATIONS = {
     "", "you", "thank you", "thanks for watching", "bye", "okay", "ok", "oh", "ah", "um", "uh",
@@ -40,6 +44,7 @@ HALLUCINATIONS = {
     "i'm sorry", "i'm sorry.", "hmm", "mm", "mhm",
 }
 _VOICE_SWITCH = object()
+_WARM_UP = object()
 _ENROLL_VOICE = re.compile(
     r"\b(this is my voice|learn my voice|enroll my voice|remember my voice|lock onto my voice)\b",
     re.I,
@@ -122,7 +127,7 @@ class F5Voice:
         self.ref_text, self.ref_rms, self.cond = ref_text, ref_rms, cond
         self.ref_len = cond.shape[-1] // self.hop
         self.max_chars = max(60, int(len(ref_text.encode()) / ref_dur * (22 - ref_dur) * VOICE.speed))
-        self.voice = wav.stem
+        self.voice = name
         log.info("voice reference: %s (%.1fs)", wav.name, ref_dur)
 
     def synth(self, text: str) -> np.ndarray:
@@ -151,6 +156,36 @@ class F5Voice:
             if self.ref_rms < self.target_rms:
                 wav = wav * self.ref_rms / self.target_rms
         return wav.squeeze().float().cpu().numpy()
+
+
+class PiperVoice:
+    """Light neural voice that runs on the CPU; the voice file downloads once into data/piper."""
+
+    rate = 24000
+
+    def __init__(self) -> None:
+        from piper_tts import PiperVoice as _Piper
+        from piper_tts.download_voices import download_voice
+
+        from config import DATA_DIR
+
+        folder = DATA_DIR / "piper"
+        folder.mkdir(parents=True, exist_ok=True)
+        if not (folder / f"{VOICE.piper_voice}.onnx").exists():
+            bus.emit("boot", "Downloading voice (60 MB, once)...")
+        name = download_voice(VOICE.piper_voice, folder)
+        self.voice = _Piper.load(str(folder / f"{name}.onnx"))
+
+    def synth(self, text: str) -> np.ndarray:
+        chunks = list(self.voice.synthesize(text))
+        if not chunks:
+            return np.zeros(0, np.float32)
+        audio = np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32)
+        src = chunks[0].sample_rate
+        if src == self.rate:
+            return audio
+        n = int(len(audio) * self.rate / src)
+        return np.interp(np.linspace(0, len(audio) - 1, n), np.arange(len(audio)), audio).astype(np.float32)
 
 
 class SapiVoice:
@@ -203,15 +238,7 @@ class Speaker:
 
     # ---------------------------------------------------------------- setup
     def load(self) -> None:
-        if VOICE.engine == "f5":
-            try:
-                bus.emit("boot", "Loading cloned voice (F5-TTS)...")
-                self.engine, self.engine_name = F5Voice(), "f5"
-            except Exception as e:
-                log.exception("F5-TTS failed, falling back to Windows SAPI: %s", e)
-                bus.emit("toast", f"Cloned voice failed to load ({e}); using Windows voice.")
-        if self.engine is None:
-            self.engine, self.engine_name = SapiVoice(), "sapi"
+        """The voice model only occupies GPU memory while spoken replies are on; it loads on the synth thread."""
         self._stream = sd.OutputStream(
             samplerate=24000, channels=1, dtype="float32", blocksize=480, callback=self._callback,
             device=AUDIO.output_device,
@@ -219,7 +246,31 @@ class Speaker:
         self._stream.start()
         threading.Thread(target=self._synth_loop, name="tts", daemon=True).start()
         bus.on("setting:voice", lambda name: self._text_q.put((_VOICE_SWITCH, name)))
+        bus.on("setting:tts_enabled", lambda on: on and self._text_q.put((_WARM_UP, None)))
+        if settings.tts_enabled:
+            self._text_q.put((_WARM_UP, None))
         self.ready.set()
+
+    def _ensure_engine(self) -> None:
+        if self.engine is not None:
+            return
+        import hw_setup
+
+        if VOICE.engine == "f5" and hw_setup.gpu_voice_ok():
+            try:
+                bus.emit("boot", "Loading cloned voice (F5-TTS)...")
+                self.engine, self.engine_name = F5Voice(), "f5"
+            except Exception as e:
+                log.exception("F5-TTS failed, falling back to the CPU voice: %s", e)
+        if self.engine is None and VOICE.engine != "sapi":
+            try:
+                self.engine, self.engine_name = PiperVoice(), "piper"
+            except Exception as e:
+                log.exception("Piper voice failed, falling back to Windows SAPI: %s", e)
+                bus.emit("toast", f"Voice failed to load ({e}); using the Windows voice.")
+        if self.engine is None:
+            self.engine, self.engine_name = SapiVoice(), "sapi"
+        log.info("voice engine: %s", self.engine_name)
 
     # ---------------------------------------------------------------- API
     def begin_turn(self) -> int:
@@ -277,6 +328,9 @@ class Speaker:
     def _synth_loop(self) -> None:
         while True:
             turn, text = self._text_q.get()
+            if turn is _WARM_UP:
+                self._ensure_engine()
+                continue
             if turn is _VOICE_SWITCH:
                 if hasattr(self.engine, "load_ref"):
                     try:
@@ -290,6 +344,14 @@ class Speaker:
                 continue
             t0 = time.perf_counter()
             try:
+                self._ensure_engine()
+                if isinstance(self.engine, F5Voice) and self.engine.voice != settings.voice:
+                    try:
+                        self.engine.load_ref(settings.voice)
+                    except Exception as exc:
+                        log.warning("Could not switch voice: %s", exc)
+                        bus.emit("toast", "Could not load the selected voice. Using the previous voice.")
+                        settings.set("voice", self.engine.voice)
                 wav = self.engine.synth(text)
             except Exception:
                 log.exception("TTS synth failed for %r", text[:60])
@@ -380,14 +442,34 @@ class Listener(threading.Thread):
             log.info("openWakeWord model: %s", AUDIO.wake_model)
         else:
             log.info("phrase wake word: %r (STT match; no openWakeWord model)", AUDIO.wake_word)
-        self.stt = WhisperModel(AUDIO.stt_model, device=AUDIO.stt_device, compute_type=AUDIO.stt_compute_type)
-        list(self.stt.transcribe(np.zeros(16000, np.float32), language=AUDIO.stt_language, beam_size=1)[0])
+        self.stt = None
+        self._whisper = WhisperModel
         log.info("speech input ready in %.1fs", time.perf_counter() - t0)
         threading.Thread(target=self._stt_loop, name="stt", daemon=True).start()
+        if settings.mic_enabled:
+            self._stt_q.put(_WARM_UP)
         self.ready.set()
+
+    def _ensure_stt(self) -> None:
+        """Whisper only occupies GPU memory once the microphone has been on; it loads on the stt thread."""
+        if self.stt is not None:
+            return
+        import hw_setup
+
+        t0 = time.perf_counter()
+        if AUDIO.stt_device == "cuda" and hw_setup.gpu_voice_ok():
+            try:
+                self.stt = self._whisper(AUDIO.stt_model, device="cuda", compute_type=AUDIO.stt_compute_type)
+            except Exception as e:
+                log.warning("Whisper on GPU failed (%s); using the CPU model", e)
+        if self.stt is None:
+            self.stt = self._whisper(AUDIO.stt_cpu_model, device="cpu", compute_type="int8")
+        list(self.stt.transcribe(np.zeros(16000, np.float32), language=AUDIO.stt_language, beam_size=1)[0])
+        log.info("Whisper ready in %.1fs", time.perf_counter() - t0)
 
     def _on_mic_toggle(self, enabled: bool) -> None:
         if enabled:
+            self._stt_q.put(_WARM_UP)
             self._open_stream()
         else:
             self._close_stream()
@@ -491,7 +573,8 @@ class Listener(threading.Thread):
             deaf = talking or (now - self.speaker.last_audio_end) < AUDIO.post_speech_deaf_s
 
             # --- openWakeWord path (skipped in phrase/STT wake mode)
-            if self.wake is not None:
+            phrase_wake = PHRASE_WAKE or bool(getattr(settings, "wake_phrase", ""))
+            if self.wake is not None and not phrase_wake:
                 wake_buf = np.concatenate([wake_buf, (frame * 32767).astype(np.int16)])
                 woke = False
                 threshold = AUDIO.wake_threshold_while_speaking if talking else AUDIO.wake_threshold
@@ -521,7 +604,7 @@ class Listener(threading.Thread):
 
             # --- while speaking: voice barge-in (optional) or phrase-wake hunt
             if self.speaker.playing and self.mode != "recording":
-                hunt_wake = PHRASE_WAKE and settings.wake_word_required
+                hunt_wake = phrase_wake and settings.wake_word_required
                 if not AUDIO.barge_in_by_voice and not hunt_wake:
                     preroll.clear()
                     continue
@@ -557,7 +640,7 @@ class Listener(threading.Thread):
             listening_open = (
                 (not settings.wake_word_required)
                 or self.mode == "armed"
-                or (PHRASE_WAKE and self.mode == "idle")
+                or (phrase_wake and self.mode == "idle")
             )
             # Learn the room floor only from non-speech, never from the user's voice.
             if prob < 0.2 and not talking:
@@ -580,7 +663,7 @@ class Listener(threading.Thread):
                 start_ms = start_ms + frame_ms if listening_open and loud_enough and prob >= start_thr else 0.0
                 if start_ms >= AUDIO.speech_start_ms:
                     self._rec_needs_wake = (
-                        PHRASE_WAKE and settings.wake_word_required and self.mode == "idle"
+                        phrase_wake and settings.wake_word_required and self.mode == "idle"
                     )
                     self.mode = "recording"
                     rec, speech_ms, silence_ms = list(preroll), start_ms, 0.0
@@ -625,15 +708,24 @@ class Listener(threading.Thread):
                 self._stt_q.task_done()
             item = self._stt_q.get()
             previous = True
+            if item is _WARM_UP:
+                try:
+                    self._ensure_stt()
+                except Exception:
+                    log.exception("Whisper failed to load")
+                continue
             if isinstance(item, tuple):
                 audio, needs_wake = item
             else:
                 audio, needs_wake = item, False
+            phrase = wake_phrase()
+            prefix = wake_pattern(phrase)
             t0 = time.perf_counter()
             try:
+                self._ensure_stt()
                 segments, _info = self.stt.transcribe(
                     audio, language=AUDIO.stt_language, beam_size=3, vad_filter=True, without_timestamps=False,
-                    condition_on_previous_text=False, initial_prompt=f"{AUDIO.wake_word},",
+                    condition_on_previous_text=False, initial_prompt=f"{phrase},",
                     no_speech_threshold=0.45, compression_ratio_threshold=2.4,
                 )
                 # Drop low-confidence / noise segments so other voices & TV don't become commands.
@@ -651,13 +743,13 @@ class Listener(threading.Thread):
                 log.exception("transcription failed")
                 raw, doubtful = "", True
             # Ambient candidates are private: no UI, light, sound, or speaker learning.
-            if needs_wake and (not WAKE_PREFIX.match(raw) or doubtful or self._is_self_echo(raw)):
+            if needs_wake and (not prefix.match(raw) or doubtful or self._is_self_echo(raw)):
                 self._reject_until = time.time() + 0.25
                 continue
             # Validate identity before wake/interrupt or enrollment side effects.
             try:
                 from voiceprint import gate
-                accept, why = gate.evaluate(audio, said_wake=bool(WAKE_PREFIX.match(raw)) and not doubtful)
+                accept, why = gate.evaluate(audio, said_wake=bool(prefix.match(raw)) and not doubtful)
             except Exception:
                 log.exception("speaker verification failed")
                 accept, why = False, "speaker verification unavailable"
@@ -673,7 +765,7 @@ class Listener(threading.Thread):
                     bus.emit("barge_in", "wake")
                 bus.emit("wake", None)
                 state.set_status(Status.TRANSCRIBING)
-                text = WAKE_PREFIX.sub("", raw).strip()
+                text = prefix.sub("", raw).strip()
                 log.info(
                     "stt %.0f ms (%.1fs audio): wake %r -> %r",
                     (time.perf_counter() - t0) * 1000, audio.size / 16000, raw, text,
@@ -682,7 +774,7 @@ class Listener(threading.Thread):
                     self.arm()
                     continue
             else:
-                text = WAKE_PREFIX.sub("", raw).strip()
+                text = prefix.sub("", raw).strip()
                 log.info("stt %.0f ms (%.1fs audio): %r", (time.perf_counter() - t0) * 1000, audio.size / 16000, text)
                 if doubtful and len(text) < 12:
                     log.info("ignored weak follow-up: %r", text)
@@ -701,7 +793,7 @@ class Listener(threading.Thread):
             if _ENROLL_VOICE.search(text):
                 text = _ENROLL_VOICE.sub("", text).strip(" ,.")
                 if len(text) < 2:
-                    text = f"Explain briefly that voice learning is active; ask me to say a few clear sentences starting with {AUDIO.wake_word}."
+                    text = f"Explain briefly that voice learning is active; ask me to say a few clear sentences starting with {phrase}."
             self.on_utterance(text)
 
     def _is_self_echo(self, heard: str) -> bool:
