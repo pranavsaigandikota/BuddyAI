@@ -205,6 +205,7 @@ class Routine:
     last_alert: str = ""
     login_nag_day: str = ""
     runs: int = 0
+    bot_id: str = ""  # empty means the original shared agent team
 
     @property
     def id(self) -> str:
@@ -222,7 +223,8 @@ class Scheduler:
         """notify(title, text, speak: bool) delivers an alert (see Jarvis.alert)."""
         self.swarm, self.client, self.notify = swarm, client, notify
         self.routines: dict[str, Routine] = {}
-        self.running: dict[str, int] = {}   # routine id -> job id
+        self.running: dict[str, int] = {}   # routine id -> job id (-1 for a bot turn)
+        self.bot_runner = None  # async callback installed by the workspace
         self._load()
         swarm.on_routine_finished = self._finished
 
@@ -251,7 +253,7 @@ class Scheduler:
             STORE.write_text(json.dumps([asdict(r) for r in self.routines.values()], indent=1), encoding="utf-8")
         except Exception as e:
             log.warning("routines not saved: %s", e)
-        bus.emit("routines", [{"id": r.id, "name": r.name, "line": r.line(), "enabled": r.enabled} for r in self.routines.values()])
+        bus.emit("routines", [{"id": r.id, "name": r.name, "line": r.line(), "schedule": r.schedule, "bot_id": r.bot_id, "last_status": r.last_status, "enabled": r.enabled} for r in self.routines.values()])
 
     def find(self, name: str) -> Routine | None:
         if not name:
@@ -271,7 +273,7 @@ class Scheduler:
             return "No routines yet."
         return "Routines: " + " | ".join(r.line() for r in self.routines.values())
 
-    def create(self, name: str, goal: str, schedule: str, kind: str = "brief", alert_if: str = "") -> str:
+    def create(self, name: str, goal: str, schedule: str, kind: str = "brief", alert_if: str = "", bot_id: str = "") -> str:
         spec = parse_schedule(schedule)
         if not spec:
             return (f"I couldn't understand the schedule {schedule!r}. Use forms like 'every 30 minutes', "
@@ -282,6 +284,9 @@ class Scheduler:
         if kind == "watch" and not alert_if:
             alert_if = "something meaningful changed since the previous check"
         r = Routine(name=name.strip()[:60], goal=goal.strip(), schedule=schedule, kind=kind, alert_if=alert_if.strip(), spec=spec)
+        r.bot_id = bot_id.strip()
+        if r.id in self.routines:
+            return f"A routine called {r.name} already exists. Choose another name."
         r.next_run = next_run(spec, datetime.now()) or 0.0
         self.routines[r.id] = r
         self._save()
@@ -354,6 +359,21 @@ class Scheduler:
     def _launch(self, r: Routine, manual: bool = False) -> str:
         if r.id in self.running:
             return f"{r.name} is already running."
+        if r.bot_id:
+            if self.bot_runner is None:
+                r.last_status = "waiting for workspace"
+                r.next_run = time.time() + 120
+                self._save()
+                return f"Couldn't start {r.name}: open the Buddy workspace first."
+            self.running[r.id] = -1
+            r.last_run = time.time()
+            r.runs += 1
+            nxt = next_run(r.spec, datetime.now())
+            r.enabled = bool(nxt)
+            r.next_run = nxt or 0.0
+            self._save()
+            asyncio.create_task(self._run_bot(r, manual))
+            return f"{r.name} started as a bot turn. The result will appear in its chat."
         goal = r.goal
         if r.kind == "watch" and r.last_result:
             goal += f"\n(Previous check result, for comparison: {r.last_result[:400]})"
@@ -372,6 +392,22 @@ class Scheduler:
         self._save()
         log.info("routine %s started (job %s)%s", r.name, m.group(1), " by request" if manual else "")
         return f"Running {r.name} now in the background; I'll report when it's done."
+
+    async def _run_bot(self, r: Routine, manual: bool) -> None:
+        try:
+            result = await self.bot_runner(r.bot_id, r.name, r.goal)
+            r.last_status = result.get("status", "failed")
+            r.last_result = result.get("text", "")
+            if r.last_status not in {"completed", "desktop job started"}:
+                self.notify(r.name, f"Routine did not finish: {r.last_result}", False)
+            self._track(r, r.last_result, None)
+        except Exception as exc:
+            r.last_status = "failed"
+            r.last_result = str(exc)
+            self.notify(r.name, f"Routine did not finish: {exc}", False)
+        finally:
+            self.running.pop(r.id, None)
+            self._save()
 
     # ---------------------------------------------------------- results
     def _finished(self, job, status: str, summary: str) -> None:

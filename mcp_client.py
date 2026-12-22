@@ -185,10 +185,14 @@ class _HttpConn:
             headers[str(k)] = str(v)
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
-        with httpx.Client(verify=ssl.create_default_context(), timeout=timeout, follow_redirects=True) as c:
+        with httpx.Client(verify=ssl.create_default_context(), timeout=timeout, follow_redirects=not bool(self.cfg.get("headers"))) as c:
             r = c.post(self.cfg["url"], json=payload, headers=headers)
+        if r.is_redirect and self.cfg.get("headers"):
+            raise RuntimeError("MCP server redirected an authenticated request. Verify its configured URL.")
         if r.status_code >= 400:
-            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+            if r.status_code in (401, 403):
+                raise RuntimeError(f"HTTP {r.status_code}: access denied. Check the token and permissions.")
+            raise RuntimeError(f"HTTP {r.status_code}: MCP server rejected the request.")
         sid = r.headers.get("mcp-session-id")
         if sid:
             self._session_id = sid

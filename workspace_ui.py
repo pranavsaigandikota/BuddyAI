@@ -7,8 +7,10 @@ see attached screenshots and files, and work together in group chats, but run no
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import ctypes
+import concurrent.futures
 import html
 import io
 import json
@@ -26,10 +28,10 @@ from pathlib import Path
 
 from PyQt6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QFont, QFontDatabase, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
+    QColor, QCursor, QFont, QFontDatabase, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QAbstractButton, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsDropShadowEffect,
+    QAbstractButton, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
@@ -48,6 +50,7 @@ BOTS_FILE = DATA_DIR / "workspace_bots.json"
 GROUPS_FILE = DATA_DIR / "workspace_groups.json"
 PAGES_DIR = DATA_DIR / "pages"
 ROUTINES_FILE = DATA_DIR / "routines.json"
+CHAT_BACKUPS_FILE = DATA_DIR / "conversation_backups.json"
 MAX_STORED = 300
 MAX_RENDERED = 150
 JARVIS_ID = "jarvis-main"
@@ -113,16 +116,19 @@ ICON_FONT = "Segoe MDL2 Assets"
 CSS = """
 QWidget#app { background: @APP@; color: #F5F5F5; font-family: '@FONT@'; font-size: 10.5pt; }
 QWidget#sidebar { background: @SIDEBAR@; }
-QWidget#main, QScrollArea#inspector { background: #0A0A0A; border-left: 1px solid rgba(245,245,245,0.06); }
+QWidget#main, QScrollArea#inspector { background: #101915; border-left: 1px solid rgba(245,245,245,0.06); }
 QWidget#topbar { background: transparent; }
+QWidget#windowControls { background: #14221b; border-radius: 8px; }
+QWidget#windowControls QPushButton { background: transparent; border-radius: 6px; padding: 2px 8px; }
+QWidget#windowControls QPushButton:hover { background: #385344; }
 QLabel { background: transparent; }
 QLabel#brand { font-family: '@DISPLAY@'; font-size: 13pt; font-weight: 600; }
 QLabel#section { color: rgba(245,245,245,0.45); font-size: 8.5pt; font-weight: 600; }
-QLabel#groupLabel { color: rgba(245,245,245,0.55); font-size: 9pt; font-weight: 600; }
+QLabel#groupLabel { color: rgba(219,231,209,0.85); font-size: 10pt; font-weight: 600; }
 QLabel#title { font-size: 11pt; font-weight: 600; }
-QLabel#muted { color: rgba(245,245,245,0.66); }
-QLabel#caption { color: rgba(245,245,245,0.42); font-size: 8.5pt; }
-QLabel#largeTitle { font-family: '@DISPLAY@'; font-size: 20pt; font-weight: 600; }
+QLabel#muted { color: #d9e4dc; }
+QLabel#caption { color: #dce8dc; font-size: 10pt; }
+QLabel#largeTitle { font-family: '@DISPLAY@'; font-size: 22pt; font-weight: 600; color: #f5f2e9; }
 QLabel#hero { font-family: '@DISPLAY@'; font-size: 24pt; font-weight: 600; }
 QLabel#heroSub { font-family: '@DISPLAY@'; font-size: 13pt; color: rgba(245,245,245,0.5); }
 QLabel#glyph { font-family: '@ICON@'; font-size: 13pt; color: rgba(245,245,245,0.7); }
@@ -131,7 +137,9 @@ QLabel#speaker { font-size: 9.5pt; font-weight: 600; }
 QLabel#kbd { color: rgba(245,245,245,0.4); font-size: 8.5pt; }
 QLabel#rowName { color: rgba(245,245,245,0.88); }
 QFrame#userBubble { border-radius: 16px; }
-QFrame#card { background: #161616; border: 1px solid rgba(245,245,245,0.08); border-radius: 14px; }
+QFrame#botBubble { background: #1a2922; border: 1px solid rgba(245,245,245,0.10); border-radius: 16px; }
+QFrame#card { background: #1a2922; border: 1px solid rgba(217,232,210,0.12); border-radius: 14px; }
+QCheckBox { color: #eef1e8; spacing: 10px; padding: 7px 4px; font-size: 10.5pt; }
 QFrame#sep { background: rgba(245,245,245,0.07); border: none; }
 QFrame#suggestion { background: transparent; border: 1px solid rgba(245,245,245,0.10); border-radius: 14px; }
 QFrame#suggestion:hover { background: rgba(245,245,245,0.05); border-color: rgba(245,245,245,0.18); }
@@ -292,8 +300,8 @@ def ident(bot: dict | None) -> str:
 def init_fonts() -> None:
     global FONT, DISPLAY_FONT, ICON_FONT
     fams = set(QFontDatabase.families())
-    FONT = next((f for f in ("Segoe UI Variable Text", "Segoe UI") if f in fams), "Segoe UI")
-    DISPLAY_FONT = next((f for f in ("Segoe UI Variable Display", "Segoe UI") if f in fams), "Segoe UI")
+    FONT = next((f for f in ("Aptos", "Segoe UI Variable Text", "Segoe UI") if f in fams), "Segoe UI")
+    DISPLAY_FONT = next((f for f in ("Aptos Display", "Segoe UI Variable Display", "Segoe UI") if f in fams), "Segoe UI")
     ICON_FONT = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in fams), "Segoe MDL2 Assets")
 
 
@@ -701,7 +709,7 @@ class SidebarRow(Clickable):
         self.setProperty("selected", False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
-        self.setFixedHeight(38)
+        self.setFixedHeight(50)
         h = QHBoxLayout(self)
         h.setContentsMargins(8, 0, 8, 0)
         h.setSpacing(10)
@@ -742,6 +750,7 @@ class MessageRow(QWidget):
         self._typing.timeout.connect(self._tick)
         self.body = QLabel()
         self.body.setWordWrap(True)
+        self.body.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         self.body.setTextFormat(Qt.TextFormat.RichText)
         self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.body.setOpenExternalLinks(True)
@@ -764,7 +773,7 @@ class MessageRow(QWidget):
             v.setSpacing(6)
             head = QHBoxLayout()
             head.setSpacing(8)
-            self.mascot = Mascot(identity, color, 22)
+            self.mascot = Mascot(identity, color, 34)
             head.addWidget(self.mascot)
             name = label(sender, "speaker")
             name.setStyleSheet(f"color: {color};")
@@ -780,14 +789,19 @@ class MessageRow(QWidget):
             head.addWidget(self.copy_btn)
             v.addLayout(head)
             self.body.setStyleSheet("font-size: 11pt;")
-            v.addWidget(self.body)
+            bot_bubble = QFrame()
+            bot_bubble.setObjectName("botBubble")
+            bubble_layout = QVBoxLayout(bot_bubble)
+            bubble_layout.setContentsMargins(16, 12, 16, 12)
+            bubble_layout.addWidget(self.body)
+            v.addWidget(bot_bubble)
         self.set_text(text)
 
     def set_text(self, text: str) -> None:
         self.raw = text
         if text:
             self._typing.stop()
-            self.body.setText(render_md(text))
+            self.body.setText(f"<span style='color:#ffffff'>{html.escape(text).replace(chr(10), '<br>')}</span>" if self.role == "user" else render_md(text))
         else:
             self._tick()
             self._typing.start()
@@ -1010,15 +1024,18 @@ def card_row(v: QVBoxLayout, title: str, right: QWidget | None = None, sub: str 
         v.addWidget(wrap)
     row = QWidget()
     h = QHBoxLayout(row)
-    h.setContentsMargins(14, 10, 12, 10)
+    h.setContentsMargins(16, 12, 14, 12)
     h.setSpacing(12)
     if lead is not None:
         h.addWidget(lead)
     elif glyph:
-        h.addWidget(label(G.get(glyph, G["robot"]), "glyph"))
+        mix = {"mic": "#e6b782|#b98e70|#211c1f", "globe": "#a5d2b8|#79a9a0|#162622"}.get(glyph, "#cbb5e0|#9b94c8|#211c2d")
+        h.addWidget(Mascot(f"settings-{glyph}", mix, 25))
     tv = QVBoxLayout()
-    tv.setSpacing(1)
-    tv.addWidget(label(title))
+    tv.setSpacing(4)
+    heading = label(title)
+    heading.setWordWrap(True)
+    tv.addWidget(heading)
     if sub:
         tv.addWidget(label(sub, "caption", wrap=True))
     h.addLayout(tv, 1)
@@ -1054,7 +1071,32 @@ class VoiceDropButton(QPushButton):
             self.file_dropped.emit(urls[0].toLocalFile())
 
 
+class WindowControlsHotspot(QWidget):
+    """Reveal window controls while the pointer is in the top-right corner."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.controls = QWidget(self)
+        self.controls.setObjectName("windowControls")
+        self.controls.hide()
+
+    def enterEvent(self, event) -> None:
+        self.controls.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        # Defer the check so transitions between child buttons do not flicker.
+        QTimer.singleShot(0, self._hide_if_pointer_left)
+        super().leaveEvent(event)
+
+    def _hide_if_pointer_left(self) -> None:
+        if not self.rect().contains(self.mapFromGlobal(QCursor.pos())):
+            self.controls.hide()
+
+
 class WorkspaceWindow(QWidget):
+    mcp_catalog_finished = pyqtSignal(str, str)
+    bot_routine_requested = pyqtSignal(object)
     voice_import_finished = pyqtSignal(str, str)
     capture_exclusion_changed = pyqtSignal(bool)
     _voice_importing = False
@@ -1071,6 +1113,8 @@ class WorkspaceWindow(QWidget):
     def __init__(self, jarvis_ref=None, parent=None) -> None:
         super().__init__(parent)
         init_fonts()
+        self.setFont(QFont(FONT, 11))
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setObjectName("app")
         self.setWindowTitle("Buddy")
         self.setWindowIcon(app_icon())
@@ -1080,11 +1124,7 @@ class WorkspaceWindow(QWidget):
         if wants_mica:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.mica = apply_backdrop(self) and wants_mica
-        self.setStyleSheet(
-            CSS.replace("@FONT@", FONT).replace("@DISPLAY@", DISPLAY_FONT).replace("@ICON@", ICON_FONT)
-            .replace("@APP@", "transparent" if self.mica else "#0A0A0A")
-            .replace("@SIDEBAR@", "rgba(16,16,16,0.40)" if self.mica else "#0F0F0F")
-        )
+        self._apply_app_palette(settings.app_palette)
 
         self.jarvis = jarvis_ref
         self.jarvis_status = Status.IDLE
@@ -1104,6 +1144,9 @@ class WorkspaceWindow(QWidget):
         self._jobs_layout: QVBoxLayout | None = None
         self._rows: list[SidebarRow] = []
 
+        self.mcp_catalog_finished.connect(self._catalog_finished)
+        self.bot_routine_requested.connect(self._start_bot_routine)
+        self._connect_bot_routines()
         self.stream_started.connect(self._on_stream_started)
         self.stream_chunk.connect(self._on_stream_chunk)
         self.stream_finished.connect(self._on_stream_finished)
@@ -1144,6 +1187,7 @@ class WorkspaceWindow(QWidget):
 
     def set_jarvis(self, jarvis_ref) -> None:
         self.jarvis = jarvis_ref
+        self._connect_bot_routines()
         if self.jarvis is not None and getattr(self.jarvis, "client", None) is not None:
             self.jarvis.client.model = pc_tools.chat_model()
         self._refresh_footer()
@@ -1362,6 +1406,25 @@ class WorkspaceWindow(QWidget):
         return bubble_color(self._conv(key)["color"])
 
     # ------------------------------------------------------------------ layout
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 50:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton and hasattr(self, "_drag_offset"):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if hasattr(self, "_drag_offset"):
+            del self._drag_offset
+        super().mouseReleaseEvent(event)
+
     def _build(self) -> None:
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1376,8 +1439,9 @@ class WorkspaceWindow(QWidget):
         self.computer_page, self.computer_body = self._page_shell("Computer", [])
         self.study_page = StudyPage()
         self.tools_page, self.tools_body = self._page_shell("Tools & MCP", self._tools_header_buttons())
+        self.settings_page, self.settings_body = self._page_shell("Settings", [])
         self.pages_page, self.pages_body = self._page_shell("Pages", self._pages_header_buttons())
-        for w in (self.chat_page, self.routines_page, self.computer_page, self.study_page, self.tools_page, self.pages_page):
+        for w in (self.chat_page, self.routines_page, self.computer_page, self.study_page, self.tools_page, self.settings_page, self.pages_page):
             self.pages.addWidget(w)
         main = QWidget()
         main.setObjectName("main")
@@ -1393,6 +1457,74 @@ class WorkspaceWindow(QWidget):
         self.inspector.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.inspector.hide()
         root.addWidget(self.inspector)
+
+        self.window_controls_hotspot = WindowControlsHotspot(self)
+        controls = self.window_controls_hotspot.controls
+        self.window_controls = controls
+        row = QHBoxLayout(controls)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(2)
+        for text, tip, callback in (
+            ("−", "Minimize", self.showMinimized),
+            ("□", "Maximize or restore", self._toggle_maximized),
+            ("×", "Hide Buddy (Ctrl+Alt+J to reopen)", self.close),
+            ("Quit", "Quit Buddy completely", self._quit_buddy),
+        ):
+            button = QPushButton(text)
+            button.setToolTip(tip)
+            button.setAccessibleName(tip)
+            button.setFixedHeight(32)
+            button.setMinimumWidth(38 if text != "Quit" else 56)
+            button.clicked.connect(callback)
+            row.addWidget(button)
+        controls.adjustSize()
+        self.window_controls_hotspot.setFixedSize(controls.width() + 16, controls.height() + 12)
+        controls.move(8, 6)
+        self._place_window_controls()
+
+    def _apply_app_palette(self, name: str) -> None:
+        palettes = {
+            "olive": ("#111916", "#17241e", "#101915", "#1a2922", "#f5f2e9", "#dce8dc"),
+            "aegean": ("#142a33", "#1b3540", "#132b34", "#223c47", "#f6f4ed", "#dcebea"),
+            "terracotta": ("#2a201c", "#392920", "#2a201c", "#46332a", "#fff7ed", "#efdfd1"),
+            "black": ("#000000", "#080808", "#000000", "#191919", "#fffef4", "#e0e7dc"),
+            "white": ("#f4f3eb", "#e5eae2", "#f4f3eb", "#ffffff", "#15261d", "#33483b"),
+        }
+        bg, side, main, card, text_color, muted = palettes.get(name, palettes["olive"])
+        style = CSS.replace("@FONT@", FONT).replace("@DISPLAY@", DISPLAY_FONT).replace("@ICON@", ICON_FONT)
+        style = style.replace("@APP@", bg).replace("@SIDEBAR@", side)
+        style = style.replace("#101915", main).replace("#1a2922", card)
+        if name == "white":
+            style += f"""
+                QWidget#app, QWidget#main, QWidget#sidebar, QFrame#card {{ color: {text_color}; }}
+                QLabel {{ color: {text_color}; }}
+                QLabel#caption, QLabel#muted, QLabel#groupLabel {{ color: {muted}; }}
+                QLineEdit, QPlainTextEdit, QComboBox, QPushButton, QCheckBox {{ color: {text_color}; background-color: #e2e9e1; }}
+                QLabel#largeTitle, QLabel#hero, QLabel#heroSub, QLabel#title, QLabel#rowName, QLabel#brand, QLabel#speaker {{ color: {text_color}; }}
+                QPlainTextEdit#composerEdit, QLineEdit#paletteEdit, QLineEdit#flatTitle {{ color: {text_color}; }}
+                QFrame#composer, QFrame#palette, QFrame#voiceBar, QFrame#chip {{ background: #e2e9e1; }}
+                QComboBox QAbstractItemView, QMenu {{ background: #ffffff; color: {text_color}; selection-background-color: #c7d8ca; }}
+                QPushButton#nav, QPushButton#icon {{ color: {text_color}; }}
+                QWidget#windowControls {{ background: #d4e1d5; }}
+                QWidget#windowControls QPushButton {{ color: {text_color}; }}
+            """
+        self.setStyleSheet(style)
+
+    def _place_window_controls(self):
+        if hasattr(self, "window_controls"):
+            self.window_controls_hotspot.move(self.width() - self.window_controls_hotspot.width(), 0)
+            self.window_controls_hotspot.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_window_controls()
+
+    def _toggle_maximized(self):
+        self.showNormal() if self.isMaximized() else self.showMaximized()
+
+    def _quit_buddy(self):
+        self.close()
+        QApplication.instance().quit()
 
     def _section(self, text: str, on_add=None) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -1415,7 +1547,7 @@ class WorkspaceWindow(QWidget):
         brand = QHBoxLayout()
         brand.setContentsMargins(6, 0, 0, 0)
         brand.setSpacing(8)
-        brand.addWidget(Mascot("buddy", "#F5F5F5", 24))
+        brand.addWidget(Mascot("buddy", "#F5F5F5", 40))
         brand.addWidget(label("Buddy", "brand"), 1)
         compose = icon_button("compose", "New chat (Ctrl+N)", 32)
         compose.clicked.connect(self._new_chat)
@@ -1502,6 +1634,11 @@ class WorkspaceWindow(QWidget):
         rb.addWidget(self.res_override_btn)
         v.addWidget(self.res_banner)
 
+        settings_link = QPushButton("Settings")
+        settings_link.setIcon(QIcon(mascot_pixmap("buddy-settings", "#a5d2b8|#d8b690|#142c25", 22)))
+        settings_link.clicked.connect(lambda: self.show_page("settings"))
+        v.addWidget(settings_link)
+
         foot = QHBoxLayout()
         foot.setContentsMargins(6, 8, 6, 0)
         foot.setSpacing(6)
@@ -1528,7 +1665,7 @@ class WorkspaceWindow(QWidget):
         self._mark_selection()
 
     def _add_row(self, box: QVBoxLayout, key: str, name: str) -> None:
-        row = SidebarRow(key, self._avatar(key, 22), name)
+        row = SidebarRow(key, self._avatar(key, 40), name)
         row.clicked.connect(lambda k=key: self.select(k))
         row.context.connect(lambda pos, k=key: self._row_menu(k, pos))
         box.addWidget(row)
@@ -1557,7 +1694,7 @@ class WorkspaceWindow(QWidget):
         top = QWidget()
         top.setObjectName("topbar")
         th = QHBoxLayout(top)
-        th.setContentsMargins(20, 12, 12, 8)
+        th.setContentsMargins(20, 12, 240, 8)
         th.setSpacing(10)
         self.head_avatar_slot = QHBoxLayout()
         th.addLayout(self.head_avatar_slot)
@@ -1573,6 +1710,10 @@ class WorkspaceWindow(QWidget):
         tv.addWidget(self.head_title)
         tv.addLayout(sub)
         th.addLayout(tv, 1)
+        history_btn = QPushButton("History")
+        history_btn.setToolTip("Restore a conversation backup or undo recorded file changes")
+        history_btn.clicked.connect(self._history_menu)
+        th.addWidget(history_btn)
         self.btn_inspector = icon_button("info", "Details (Ctrl+I)", 32, checkable=True)
         self.btn_inspector.clicked.connect(self._toggle_inspector)
         th.addWidget(self.btn_inspector)
@@ -1597,7 +1738,7 @@ class WorkspaceWindow(QWidget):
         vh.setContentsMargins(12, 8, 10, 8)
         vh.setSpacing(12)
         jarvis = self._conv(JARVIS_KEY)
-        self.voice_mascot = Mascot(ident(jarvis), jarvis["color"], 34)
+        self.voice_mascot = Mascot(ident(jarvis), jarvis["color"], 44)
         vh.addWidget(self.voice_mascot)
         vt = QVBoxLayout()
         vt.setSpacing(0)
@@ -1695,7 +1836,7 @@ class WorkspaceWindow(QWidget):
     def _routine_header_buttons(self) -> list[QPushButton]:
         new = QPushButton("New routine")
         new.setObjectName("primary")
-        new.clicked.connect(lambda: self._prefill_jarvis("Create a routine that "))
+        new.clicked.connect(self._new_routine_dialog)
         return [new]
 
     def _pages_header_buttons(self) -> list[QPushButton]:
@@ -1717,7 +1858,7 @@ class WorkspaceWindow(QWidget):
     # ------------------------------------------------------------------ navigation
     def show_page(self, name: str) -> None:
         target = {"routines": self.routines_page, "computer": self.computer_page, "study": self.study_page,
-                  "tools": self.tools_page, "pages": self.pages_page}[name]
+                  "tools": self.tools_page, "settings": self.settings_page, "pages": self.pages_page}[name]
         self.pages.setCurrentWidget(target)
         for k, b in self.nav.items():
             b.setChecked(k == name)
@@ -1725,7 +1866,7 @@ class WorkspaceWindow(QWidget):
         self._mark_selection()
         self._screen_timer.stop()
         {"routines": self._fill_routines, "computer": self._fill_computer, "study": self.study_page.refresh,
-         "tools": self._fill_tools, "pages": self._fill_pages}[name]()
+         "tools": self._fill_tools, "settings": self._fill_settings, "pages": self._fill_pages}[name]()
         fade_in(target, 180)
 
     def select(self, key: str) -> None:
@@ -1743,7 +1884,7 @@ class WorkspaceWindow(QWidget):
         self._mark_selection()
 
         clear_layout(self.head_avatar_slot)
-        self.head_avatar_slot.addWidget(self._avatar(key, 30))
+        self.head_avatar_slot.addWidget(self._avatar(key, 46))
         self.head_title.setText(conv["name"])
         is_group = key.startswith("group:")
         is_jarvis = conv.get("kind") == "jarvis"
@@ -1904,7 +2045,21 @@ class WorkspaceWindow(QWidget):
         v.addSpacing(6)
 
         if not is_group:
-            self._inspector_look(v, conv)
+            edit_look = QPushButton("Edit avatar")
+            edit_look.setToolTip("Show or hide avatar colors and character options")
+            edit_look.setCheckable(True)
+            edit_look.setFixedWidth(112)
+            look_options = QWidget()
+            look_layout = QVBoxLayout(look_options)
+            look_layout.setContentsMargins(0, 0, 0, 0)
+            self._inspector_look(look_layout, conv)
+            look_options.hide()
+            edit_look.setChecked(bool(getattr(self, "_avatar_edit_open", False)))
+            look_options.setVisible(edit_look.isChecked())
+            edit_look.toggled.connect(look_options.setVisible)
+            edit_look.toggled.connect(lambda on: setattr(self, "_avatar_edit_open", on))
+            v.addWidget(edit_look, 0, Qt.AlignmentFlag.AlignHCenter)
+            v.addWidget(look_options)
         if conv.get("kind") == "jarvis":
             self._inspector_jarvis(v)
         elif is_group:
@@ -1915,6 +2070,8 @@ class WorkspaceWindow(QWidget):
         self.inspector.setWidget(body)
 
     def _inspector_look(self, v: QVBoxLayout, conv: dict) -> None:
+        from mascot import COLOR_MIXES
+
         v.addWidget(group_label("Look"))
         sw = QHBoxLayout()
         sw.setSpacing(7)
@@ -1929,6 +2086,47 @@ class WorkspaceWindow(QWidget):
             sw.addWidget(b)
         sw.addStretch(1)
         v.addLayout(sw)
+
+        v.addWidget(group_label("Color mixes"))
+        mix_row_1 = QHBoxLayout()
+        mix_row_2 = QHBoxLayout()
+        mix_row_1.setSpacing(7)
+        mix_row_2.setSpacing(7)
+        for idx, (mname, c1, c2, c3) in enumerate(COLOR_MIXES):
+            mix_spec = f"{c1}|{c2}|{c3}"
+            mb = QPushButton()
+            mb.setObjectName("swatch")
+            mb.setFixedSize(26, 24)
+            mb.setToolTip(mname)
+            active = conv["color"].lower() in (mname.lower(), mix_spec.lower())
+            ring = "#FFFFFF" if active else "rgba(245,245,245,0.15)"
+            mb.setStyleSheet(
+                f"background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {c1}, stop:0.55 {c2}, stop:1 {c3}); "
+                f"border: 2px solid {ring}; border-radius: 6px;"
+            )
+            mb.setCursor(Qt.CursorShape.PointingHandCursor)
+            mb.clicked.connect(lambda _c=False, m=mix_spec: self._recolor(m))
+            (mix_row_1 if idx < 5 else mix_row_2).addWidget(mb)
+        mix_row_1.addStretch(1)
+        mix_row_2.addStretch(1)
+        v.addLayout(mix_row_1)
+        v.addLayout(mix_row_2)
+
+        custom_mix = QPushButton("Custom color mix…")
+
+        def _pick_custom_mix():
+            c1 = QColorDialog.getColor(QColor("#60A5FA"), self, "Pick primary creature color")
+            if not c1.isValid():
+                return
+            c2 = QColorDialog.getColor(c1.lighter(130), self, "Pick secondary/accent color")
+            if not c2.isValid():
+                return
+            c3 = c1.darker(160)
+            self._recolor(f"{c1.name()}|{c2.name()}|{c3.name()}")
+
+        custom_mix.clicked.connect(_pick_custom_mix)
+        v.addWidget(custom_mix)
+
         shuffle = QPushButton("New character")
         shuffle.setIcon(glyph_icon(G["shuffle"]))
         shuffle.clicked.connect(self._shuffle_look)
@@ -2036,9 +2234,128 @@ class WorkspaceWindow(QWidget):
     def _make_row(self, key: str, conv: dict, m: dict, text: str | None = None) -> MessageRow:
         content = m.get("content", "") if text is None else text
         if m.get("role") == "user":
-            return MessageRow("user", "You", "", "", content, m.get("ts"), self._bubble_for(key))
-        sender, color, identity = self._speaker(conv, m)
-        return MessageRow("assistant", sender, color, identity, content, m.get("ts") or time.time())
+            row = MessageRow("user", "You", "", "", content, m.get("ts"), self._bubble_for(key))
+        else:
+            sender, color, identity = self._speaker(conv, m)
+            row = MessageRow("assistant", sender, color, identity, content, m.get("ts") or time.time())
+        # Live streaming rows are not stored messages and cannot be edited or rewound.
+        if any(item is m for item in conv.get("messages", [])):
+            for widget in (row, row.body):
+                widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                widget.customContextMenuRequested.connect(lambda pos, w=widget: self._message_menu(key, m, w.mapToGlobal(pos)))
+            row.setToolTip("Right-click to edit this message or rewind this conversation")
+        return row
+
+    def _archive_chat(self, key: str, conv: dict, reason: str) -> None:
+        backups = _load_json(CHAT_BACKUPS_FILE, [])
+        if not isinstance(backups, list):
+            raise ValueError("Conversation backup file is not valid.")
+        backups.append({"key": key, "name": conv.get("name", "Chat"), "time": time.time(),
+                        "reason": reason, "messages": conv.get("messages", [])})
+        _save_json(CHAT_BACKUPS_FILE, backups)
+
+    def _message_menu(self, key: str, message: dict, pos) -> None:
+        menu = QMenu(self)
+        menu.addAction("Edit message…", lambda: self._edit_message(key, message))
+        menu.addAction("Rewind chat to here…", lambda: self._rewind_chat(key, message))
+        menu.exec(pos)
+
+    def _edit_message(self, key: str, message: dict) -> None:
+        conv = self._conv(key)
+        if not conv or key in self.busy or not any(m is message for m in conv["messages"]):
+            self._show_hint("Wait for this conversation to finish before editing it.")
+            return
+        value, ok = QInputDialog.getMultiLineText(self, "Edit message", "Edit the saved text (this does not rerun the bot):", message.get("content", ""))
+        if not ok or value == message.get("content", ""):
+            return
+        try:
+            self._archive_chat(key, conv, "Before message edit")
+            message["content"] = value
+            message["edited"] = True
+            self._save_all()
+            self._render()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Edit message", f"Could not save a backup: {exc}")
+
+    def _rewind_chat(self, key: str, message: dict) -> None:
+        conv = self._conv(key)
+        if not conv or key in self.busy:
+            self._show_hint("Wait for this conversation to finish before rewinding it.")
+            return
+        index = next((i for i, m in enumerate(conv["messages"]) if m is message), -1)
+        if index < 0:
+            return
+        count = len(conv["messages"]) - index - 1
+        if not count:
+            self._show_hint("This is already the latest message.")
+            return
+        if QMessageBox.question(self, "Rewind conversation", f"Remove {count} later message(s) from this chat? A restorable conversation backup will be saved. This will not undo files, web actions, or other PC activity.") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._archive_chat(key, conv, "Before chat rewind")
+            conv["messages"] = conv["messages"][:index + 1]
+            self._save_all()
+            self._render()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Rewind conversation", f"Could not save a backup: {exc}")
+
+    def _history_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction("Restore conversation backup…", self._restore_chat_backup)
+        menu.addAction("Undo recorded file changes…", self._file_history)
+        menu.exec(QCursor.pos())
+
+    def _restore_chat_backup(self) -> None:
+        key = self.current_key
+        conv = self._conv(key)
+        backups = _load_json(CHAT_BACKUPS_FILE, [])
+        choices = [b for b in backups if isinstance(b, dict) and b.get("key") == key]
+        if not choices:
+            QMessageBox.information(self, "Conversation history", "No saved backups for this chat. Right-click a message to edit or rewind it.")
+            return
+        labels = [f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(b['time']))} — {b['reason']} ({i + 1})" for i, b in enumerate(choices)]
+        selected, ok = QInputDialog.getItem(self, "Conversation history", "Choose a backup:", labels, len(labels) - 1, False)
+        if not ok or not conv:
+            return
+        if key in self.busy:
+            self._show_hint("Wait for the conversation to finish before restoring it.")
+            return
+        if QMessageBox.question(self, "Restore conversation", "Replace the current chat with this backup? The current chat will be saved first. Files and web actions are unaffected.") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._archive_chat(key, conv, "Before backup restore")
+            conv["messages"] = choices[labels.index(selected)]["messages"]
+            self._save_all()
+            self._render()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Restore conversation", str(exc))
+
+    def _file_history(self) -> None:
+        from safety_gate import gate
+        records = gate.undo_mgr.list_undo(limit=100)
+        if not records:
+            QMessageBox.information(self, "File history", "No recorded file changes are available to undo.")
+            return
+        labels = [f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['created_at']))} — {r['action']} — {r['path']} ({i + 1})" for i, r in enumerate(records)]
+        chosen, ok = QInputDialog.getItem(self, "File history", "Undo this change and all newer recorded file changes:", labels, 0, False)
+        if not ok:
+            return
+        target = labels.index(chosen)
+        selected = records[:target + 1]
+        preview = "\n".join(f"• {r['action']}: {r['path']}" + (f" → {r['dest_path']}" if r.get('dest_path') else "") for r in selected)
+        if QMessageBox.question(self, "Confirm file undo", f"Undo these {len(selected)} recorded change(s), newest first?\n\n{preview}\n\nUndo stops if a file changed later. Unrecorded changes, browser actions and shell commands cannot be rewound. Earlier undos may already have applied if a later one fails.") != QMessageBox.StandardButton.Yes:
+            return
+        current = gate.undo_mgr.list_undo(limit=100)
+        if [r['op_id'] for r in current[:len(selected)]] != [r['op_id'] for r in selected]:
+            QMessageBox.warning(self, "File history", "File history changed. Open it again to review the latest changes.")
+            return
+        results = []
+        for r in selected:
+            outcome = gate.undo_mgr.undo(r["op_id"])
+            results.append(outcome)
+            if not outcome.startswith("Undid "):
+                break
+        QMessageBox.information(self, "File undo results", "\n".join(results))
 
     def _hero(self, key: str, conv: dict) -> QWidget:
         box = QWidget()
@@ -2319,7 +2636,7 @@ class WorkspaceWindow(QWidget):
         return out
 
     def _stream(self, key: str, bot: dict, system: str, history: list[dict], images: list[str],
-                sender_label: str | None = None, deep: bool = False) -> str:
+                sender_label: str | None = None, deep: bool = False, routine_state: dict | None = None) -> str:
         """One agent turn: the model may call PC and web tools (many times in deep research) before it answers."""
         sender = sender_label or bot["name"]
         if resource_monitor.monitor.paused:
@@ -2352,12 +2669,16 @@ class WorkspaceWindow(QWidget):
         use_tools = bot.get("pc_access", True)
         parts = [system.strip()]
         if use_tools:
-            parts.append(pc_tools.TOOLS_PROMPT.format(home=Path.home()))
+            parts.append(pc_tools.TOOLS_PROMPT.format(home=Path.home(), workspace=pc_tools.DEFAULT_WORK_DIR))
+            if self.jarvis is not None:
+                parts.append("Use computer_task only if the user asks you to control their computer or the task actually requires visible desktop interaction. Prefer your ordinary tools when they can do the job. This operates the user's shared PC, not a separate computer, and runs in the background; do not claim it finished before its result is reported.")
             if weak_pc:
                 parts.append(pc_tools.WEAK_PC_CONTROL_PROMPT)
             if deep:
                 parts.append(pc_tools.DEEP_RESEARCH_PROMPT)
-        parts.append(pc_tools.FORMAT_PROMPT)
+        from brain import wants_detail
+        detail = wants_detail(last_user, settings.reply_style)
+        parts.append("Answer completely with runnable code and explanation when requested. Avoid filler." if detail else "Keep everyday replies concise. Use Markdown when it helps.")
         msgs = [{"role": "system", "content": "\n\n".join(p for p in parts if p)}]
         for i, m in enumerate(history):
             entry = dict(m)
@@ -2376,19 +2697,27 @@ class WorkspaceWindow(QWidget):
         full, nudges = "", 0
         recovering = False
         attempted_actions = set()
+        approve_all = False
         try:
             for round_no in range(budget + 2):
                 if not use_cloud:
                     pc_tools.enforce_vram_budget(model)
                 body = {"model": model, "messages": msgs, "stream": True,
                         "options": {"num_ctx": eff_ctx}}
+                if detail:
+                    body["options"]["num_predict"] = 4096 if use_cloud else -1
                 if deep or should_offload:
                     body["keep_alive"] = "10m"
                 if recovering and not use_cloud and model.lower().startswith("gpt-oss"):
                     body["think"] = "low"
-                    body["options"]["num_predict"] = 1024
+                    if not detail:
+                        body["options"]["num_predict"] = 1024
                 if use_tools and round_no < budget and not recovering:
                     body["tools"] = pc_tools.all_tools()
+                    if self.jarvis is not None:
+                        body["tools"] = list(body["tools"]) + [pc_tools._fn(
+                            "computer_task", "Start a visible desktop task using Buddy's shared computer operator. The task runs in the background.",
+                            {"goal": {"type": "string"}}, ["goal"])]
                 text, thinking, calls, last = "", "", [], 0.0
                 for chunk in cloud_brain.chat_stream(body, use_cloud):
                     if key in self.cancel:
@@ -2450,11 +2779,36 @@ class WorkspaceWindow(QWidget):
                     else:
                         if pc_tools.needs_approval(name, args):
                             attempted_actions.add(operation)
-                        result = pc_tools.run(name, args, approve=lambda action: (
-                            self._approved(bot.get("name", "Buddy"), action) and key not in self.cancel
-                        ))
+                        def approve_action(action):
+                            nonlocal approve_all
+                            if key in self.cancel:
+                                return False
+                            if approve_all:
+                                return True
+                            decision = self._approved(bot.get("name", "Buddy"), action, key)
+                            approve_all = decision == "all"
+                            return decision in {"once", "all"} and key not in self.cancel
+
+                        if name == "computer_task":
+                            goal = str(args.get("goal") or "").strip()
+                            if not goal:
+                                result = "No computer task was provided."
+                            elif not approve_action(f"Use the shared desktop for: {goal}"):
+                                result = "Computer task was not approved."
+                            elif self.jarvis is None:
+                                result = "The computer operator is not running."
+                            else:
+                                future = asyncio.run_coroutine_threadsafe(
+                                    self.jarvis.actions.computer_task({"goal": goal, "mode": "desktop"}), self.jarvis.loop)
+                                result = future.result(timeout=15)
+                                if routine_state is not None and "started in the background" in result:
+                                    routine_state["desktop_pending"] = True
+                        else:
+                            result = pc_tools.run(name, args, approve=approve_action, user_text=last_user, turn_id=key)
                     msgs.append({"role": "tool", "tool_name": name, "content": result})
         except Exception as e:
+            if routine_state is not None:
+                routine_state["failed"] = True
             full = (full + "\n\n" if full else "") + f"\u26a0 {model}: {e}"
         finally:
             if should_offload:
@@ -2465,24 +2819,31 @@ class WorkspaceWindow(QWidget):
         self.stream_finished.emit(key, bot["id"], sender, answer)
         return full.strip() or answer
 
-    def _approved(self, bot_name: str, action: str) -> bool:
-        """Ask on the UI thread and wait; called from agent worker threads."""
-        req = {"text": action, "bot": bot_name, "event": threading.Event(), "allowed": False}
+    def _approved(self, bot_name: str, action: str, key: str) -> str:
+        """Wait for a UI decision, but stop waiting when this task is cancelled."""
+        req = {"text": action, "bot": bot_name, "event": threading.Event(), "decision": "deny", "key": key}
         self.approval_requested.emit(req)
-        req["event"].wait()
-        return req["allowed"]
+        while not req["event"].wait(0.2):
+            if key in self.cancel:
+                return "deny"
+        return req["decision"]
 
     def _ask_approval(self, req: dict) -> None:
+        if req["key"] in self.cancel:
+            req["event"].set()
+            return
         box = QMessageBox(self)
         box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setWindowTitle("Allow this action?")
-        box.setText(f"{req['bot']} wants to run a tool.")
+        box.setWindowTitle("Buddy needs your approval")
+        box.setText(f"{req['bot']} is ready to continue.")
+        box.setInformativeText("Approve all applies only to this task, including commands and connected tools. Open Details to review the requested action.")
         box.setDetailedText(req["text"])
-        allow = box.addButton("Allow once", QMessageBox.ButtonRole.AcceptRole)
+        once = box.addButton("Approve once", QMessageBox.ButtonRole.AcceptRole)
+        all_actions = box.addButton("Approve all for this task", QMessageBox.ButtonRole.YesRole)
         deny = box.addButton("Deny", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(deny)
         box.exec()
-        req["allowed"] = box.clickedButton() is allow
+        req["decision"] = "all" if box.clickedButton() is all_actions else "once" if box.clickedButton() is once else "deny"
         req["event"].set()
 
     def _run_persona(self, key: str, text: str, images: list[str], deep: bool = False) -> None:
@@ -2571,6 +2932,8 @@ class WorkspaceWindow(QWidget):
             self.live_row = None
             if self.chat.near_bottom():
                 QTimer.singleShot(0, self.chat.scroll_to_bottom)
+            # Rebuild the completed row with its history actions.
+            QTimer.singleShot(0, self._render)
 
     def _on_busy_changed(self, key: str, busy: bool) -> None:
         if busy:
@@ -2725,7 +3088,7 @@ class WorkspaceWindow(QWidget):
         self._save_timer.start()
         self._fill_sidebar()
         clear_layout(self.head_avatar_slot)
-        self.head_avatar_slot.addWidget(self._avatar(self.current_key, 30))
+        self.head_avatar_slot.addWidget(self._avatar(self.current_key, 46))
 
     def _group_changed(self, on: bool) -> None:
         group = self._conv(self.current_key)
@@ -2774,8 +3137,91 @@ class WorkspaceWindow(QWidget):
             sw.toggled.connect(lambda on, n=r.get("name"): self._routine_cmd("resume" if on else "pause", n))
             rh.addWidget(run)
             rh.addWidget(sw)
-            card_row(cv, r.get("name", "Routine"), right, sub=str(r.get("schedule", "")), glyph="routines")
+            bot = self._bot(r.get("bot_id")) if r.get("bot_id") else None
+            owner = bot["name"] if bot else ("Missing bot" if r.get("bot_id") else "Buddy's agent team")
+            status = f" · Last run: {r['last_status']}" if r.get("last_status") else ""
+            card_row(cv, r.get("name", "Routine"), right, sub=f"{r.get('schedule', '')} · {owner}{status}", glyph="routines")
         self.routines_body.addWidget(card)
+
+    def _connect_bot_routines(self) -> None:
+        scheduler = getattr(self.jarvis, "routines", None)
+        if scheduler is not None:
+            scheduler.bot_runner = self._dispatch_bot_routine
+
+    async def _dispatch_bot_routine(self, bot_id: str, name: str, goal: str) -> dict:
+        future = concurrent.futures.Future()
+        self.bot_routine_requested.emit({"bot_id": bot_id, "name": name, "goal": goal, "future": future})
+        return await asyncio.wrap_future(future)
+
+    def _start_bot_routine(self, req: dict) -> None:
+        future = req["future"]
+        key = f"bot:{req['bot_id']}"
+        bot = self._bot(req["bot_id"])
+        if bot is None or bot.get("kind") != "persona":
+            future.set_result({"status": "failed", "text": "The assigned bot is no longer available."})
+            return
+        if key in self.busy:
+            future.set_result({"status": "failed", "text": "The bot is busy with another conversation."})
+            return
+        self._on_busy_changed(key, True)
+        prompt = f"Scheduled routine: {req['name']}\n\n{req['goal']}"
+        self._append(key, {"role": "user", "content": prompt})
+        history = self._history(bot, group=False)
+
+        def run() -> None:
+            try:
+                state = {}
+                text = self._stream(key, bot, bot.get("instructions", ""), history, [], routine_state=state)
+                status = ("failed" if key in self.cancel or state.get("failed") or text.startswith("⚠") or text.startswith("The model returned no final answer")
+                          else "desktop job started" if state.get("desktop_pending") else "completed")
+                future.set_result({"status": status, "text": text})
+            except Exception as exc:
+                future.set_result({"status": "failed", "text": str(exc)})
+            finally:
+                self.busy_changed.emit(key, False)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _new_routine_dialog(self) -> None:
+        if self.jarvis is None or not getattr(self.jarvis, "routines", None):
+            QMessageBox.information(self, "Routines", "Open Buddy from its shortcut to schedule routines.")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("New routine")
+        layout = QVBoxLayout(dlg)
+        name = QLineEdit()
+        name.setPlaceholderText("Routine name")
+        goal = QPlainTextEdit()
+        goal.setPlaceholderText("What should the bot do?")
+        goal.setMinimumHeight(100)
+        schedule = QLineEdit()
+        schedule.setPlaceholderText("For example: weekdays at 8:30")
+        owner = QComboBox()
+        owner.addItem("Buddy's agent team", "")
+        for bot in self._personas():
+            owner.addItem(bot["name"], bot["id"])
+        for title, widget in (("Name", name), ("Task", goal), ("Schedule", schedule), ("Run with", owner)):
+            layout.addWidget(QLabel(title))
+            layout.addWidget(widget)
+        note = QLabel("Bot routines use that bot's model and instructions. Keep Buddy running; desktop actions may need approval.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        create = QPushButton("Create routine")
+        layout.addWidget(create)
+        def submit() -> None:
+            from routines import parse_schedule
+            n, task, timing = name.text().strip(), goal.toPlainText().strip(), schedule.text().strip()
+            if not n or not task or not parse_schedule(timing):
+                QMessageBox.information(dlg, "New routine", "Enter a name, task, and schedule such as weekdays at 8:30.")
+                return
+            scheduler = self.jarvis.routines
+            bot_id = owner.currentData() or ""
+            def save() -> None:
+                message = scheduler.create(n, task, timing, kind="task", bot_id=bot_id)
+                bus.emit("hint", message)
+            self.jarvis.loop.call_soon_threadsafe(save)
+            dlg.accept()
+        create.clicked.connect(submit)
+        dlg.exec()
 
     def _routine_cmd(self, action: str, name: str | None) -> None:
         if not name:
@@ -2828,8 +3274,14 @@ class WorkspaceWindow(QWidget):
         except Exception as e:
             self.preview.setText(f"Screen capture failed: {e}")
 
-    def _voice_settings(self) -> None:
-        self.tools_body.addWidget(group_label("Assistant settings"))
+    def _fill_settings(self) -> None:
+        clear_layout(self.settings_body)
+        self._voice_settings(self.settings_body)
+
+    def _voice_settings(self, body=None) -> None:
+        if body is None:
+            body = self.tools_body
+        body.addWidget(group_label("Assistant settings"))
         card, content = make_card()
         phrase = QLineEdit(wake_phrase())
         phrase.setMaxLength(64)
@@ -2846,8 +3298,15 @@ class WorkspaceWindow(QWidget):
 
         save.clicked.connect(save_phrase)
         phrase.returnPressed.connect(save_phrase)
-        card_row(content, "Wake word or phrase", phrase, glyph="mic")
-        content.addWidget(save)
+        phrase_controls = QWidget()
+        phrase_row = QHBoxLayout(phrase_controls)
+        phrase_row.setContentsMargins(0, 0, 0, 0)
+        phrase_row.setSpacing(8)
+        phrase.setMinimumWidth(180)
+        save.setText("Save")
+        phrase_row.addWidget(phrase)
+        phrase_row.addWidget(save)
+        card_row(content, "Wake phrase", phrase_controls, sub="Say this to start a conversation.")
         choices = QComboBox()
         for name in VOICE.available():
             choices.addItem(name.title(), name)
@@ -2860,15 +3319,20 @@ class WorkspaceWindow(QWidget):
         drop.setEnabled(not self._voice_importing)
         drop.file_dropped.connect(self._import_voice_clip)
         drop.clicked.connect(self._browse_voice_clip)
-        hide_cb = QCheckBox("Hide BuddyAI from screen recorders & screenshots (Ctrl+Alt+H)")
+        card_row(content, "Import a voice", drop, sub="Use a clear 3–12 second clip with the speaker’s permission. Requires F5-TTS and a supported NVIDIA GPU.")
+        body.addWidget(card)
+
+        body.addWidget(group_label("Privacy & shortcuts"))
+        card, content = make_card()
+        hide_cb = QCheckBox("Hide BuddyAI")
         hide_cb.setChecked(bool(settings.hide_from_capture))
         hide_cb.toggled.connect(lambda checked: settings.set("hide_from_capture", bool(checked)))
-        content.addWidget(hide_cb)
+        card_row(content, "Screen capture", hide_cb, sub="Hide Buddy from supported screenshots and recordings.")
 
         sc_enabled_cb = QCheckBox("Enable global keyboard shortcuts")
         sc_enabled_cb.setChecked(bool(settings.shortcuts_enabled))
         sc_enabled_cb.toggled.connect(lambda checked: settings.set("shortcuts_enabled", bool(checked)))
-        content.addWidget(sc_enabled_cb)
+        card_row(content, "Global shortcuts", sc_enabled_cb, sub="Changes take effect after restarting Buddy.")
 
         import shortcuts as _shortcuts
         sc_edits: dict[str, QLineEdit] = {}
@@ -2876,7 +3340,8 @@ class WorkspaceWindow(QWidget):
             ed = QLineEdit(str(info["combo"]))
             ed.setMaxLength(32)
             sc_edits[action_id] = ed
-            card_row(content, str(info["label"]), ed, glyph="keyboard")
+            ed.setFixedWidth(150)
+            card_row(content, str(info["label"]), ed)
 
         sc_btns = QHBoxLayout()
         sc_save = QPushButton("Save shortcuts")
@@ -2900,10 +3365,19 @@ class WorkspaceWindow(QWidget):
         sc_reset.clicked.connect(_reset_shortcuts)
         sc_btns.addWidget(sc_save)
         sc_btns.addWidget(sc_reset)
-        content.addLayout(sc_btns)
+        buttons = QWidget()
+        button_row = QHBoxLayout(buttons)
+        button_row.setContentsMargins(16, 12, 16, 16)
+        button_row.addStretch()
+        button_row.addLayout(sc_btns)
+        content.addWidget(buttons)
+        body.addWidget(card)
+        body.addWidget(group_label("Module preferences"))
+        card, content = make_card()
+        content.setContentsMargins(16, 16, 16, 16)
+        content.setSpacing(4)
 
         import features as _features
-        content.addWidget(group_label("Module preferences"))
         content.addWidget(label("Saved for setup. Re-run the installer to add dependencies. These preferences do not disable running features.", "caption", wrap=True))
         feat_state = _features.load_features()
         for fkey, finfo in _features.FEATURE_CATALOG.items():
@@ -2911,9 +3385,51 @@ class WorkspaceWindow(QWidget):
             fcb.setChecked(bool(feat_state.get(fkey, False)))
             fcb.toggled.connect(lambda checked, k=fkey: _features.set_feature(k, bool(checked)))
             content.addWidget(fcb)
-        content.addWidget(drop)
-        content.addWidget(label("Use a clear 3–12 second clip with permission from the speaker. Cloning uses F5-TTS on a supported NVIDIA GPU. The clip stays on this PC.", "caption", wrap=True))
-        self.tools_body.addWidget(card)
+        body.addWidget(card)
+        body.addWidget(group_label("Appearance & replies"))
+        card, content = make_card()
+        app_colors = QComboBox()
+        for label_text, key in (("Olive & Gold", "olive"), ("Aegean & Lilac", "aegean"),
+                                ("Terracotta & Mint", "terracotta"), ("White & Ink", "white"),
+                                ("Black & Chalk", "black")):
+            app_colors.addItem(label_text, key)
+        app_colors.setCurrentIndex(max(0, app_colors.findData(settings.app_palette)))
+
+        def set_app_palette():
+            name = app_colors.currentData()
+            settings.set("app_palette", name)
+            self._apply_app_palette(name)
+
+        app_colors.currentIndexChanged.connect(set_app_palette)
+        card_row(content, "App colors", app_colors, sub="Choose the same palette used on the Buddy website.")
+        reply = QComboBox()
+        reply.addItem("Balanced · brief by default, detailed when needed", "balanced")
+        reply.addItem("Detailed · more explanation by default", "detailed")
+        reply.setCurrentIndex(max(0, reply.findData(settings.reply_style)))
+        reply.currentIndexChanged.connect(lambda _: settings.set("reply_style", reply.currentData()))
+        card_row(content, "Reply length", reply, glyph="pages")
+        from mascot import COLOR_MIXES
+        buddy = self._conv(JARVIS_KEY)
+        creature = Mascot(ident(buddy), buddy["color"], 62)
+        palette = QComboBox()
+        palette.addItem("Current mix", "")
+        for name, primary, secondary, outline in COLOR_MIXES:
+            spec = f"{primary}|{secondary}|{outline}"
+            palette.addItem(QIcon(mascot_pixmap(ident(buddy), spec, 23)), name, spec)
+            if buddy["color"].lower() in (name.lower(), spec.lower()):
+                palette.setCurrentIndex(palette.count() - 1)
+
+        def change_mix(_: int) -> None:
+            spec = palette.currentData()
+            if spec:
+                buddy["color"] = spec
+                creature.set_identity(ident(buddy), spec)
+                self._save_all()
+                self._fill_sidebar()
+
+        palette.currentIndexChanged.connect(change_mix)
+        card_row(content, "Buddy’s color mix", palette, lead=creature)
+        body.addWidget(card)
 
     def _browse_voice_clip(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Choose an audio clip", str(Path.home()), "Audio (*.wav *.mp3 *.m4a *.flac *.ogg *.opus *.aac *.wma *.mp4 *.webm);;All files (*)")
@@ -2938,7 +3454,10 @@ class WorkspaceWindow(QWidget):
             self.voice_import_finished.connect(self._voice_import_done)
             self._voice_import_signal_connected = True
         self._voice_importing = True
-        self._fill_tools()
+        if self.pages.currentWidget() is self.settings_page:
+            self._fill_settings()
+        else:
+            self._fill_tools()
 
         def prepare():
             from voice_import import import_voice
@@ -2959,6 +3478,8 @@ class WorkspaceWindow(QWidget):
             settings.set("voice", name)
         if self.pages.currentWidget() is self.tools_page:
             self._fill_tools()
+        elif self.pages.currentWidget() is self.settings_page:
+            self._fill_settings()
         if error:
             QMessageBox.warning(self, "Voice import failed", error)
 
@@ -3085,7 +3606,7 @@ class WorkspaceWindow(QWidget):
             if srv.id in have:
                 right = label("Added", "caption")
             else:
-                right = QPushButton("Add")
+                right = QPushButton("Setup guide" if srv.ask == "guide" else "Add")
                 right.clicked.connect(lambda _c=False, s=srv: self._add_catalog_server(s))
             card_row(cv_c, srv.name, right, sub=srv.blurb, glyph=srv.glyph)
         self.tools_body.addWidget(card_c)
@@ -3216,11 +3737,20 @@ class WorkspaceWindow(QWidget):
 
     def _add_catalog_server(self, srv: mcp_catalog.CatalogServer) -> None:
         value = ""
+        if srv.ask == "guide":
+            QMessageBox.information(self, f"{srv.name} setup", "Buddy does not yet support this service’s OAuth sign-in. The official guide will open in your browser.")
+            webbrowser.open(srv.setup_url)
+            return
         if srv.ask == "folder":
             value = QFileDialog.getExistingDirectory(self, srv.ask_label, str(Path.home()))
             if not value:
                 return
         elif srv.ask == "token":
+            if QMessageBox.question(self, f"Connect {srv.name}",
+                                    "Use a narrowly scoped token. Buddy stores it in its local MCP configuration file and sends it to this service. Continue?",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
             value, ok = QInputDialog.getText(self, f"Add {srv.name}", srv.ask_label, QLineEdit.EchoMode.Password)
             if not ok or not value.strip():
                 return
@@ -3232,16 +3762,24 @@ class WorkspaceWindow(QWidget):
             return
 
         def go() -> None:
-            err = mcp_catalog.install_runtime(srv) if runtime else ""
-            if err:
-                QTimer.singleShot(0, lambda: QMessageBox.warning(self, f"Add {srv.name}", err))
-                return
-            entry = mcp_catalog.add(srv, value)
-            QTimer.singleShot(0, self._fill_tools)
-            mcp_client.manager.refresh(entry["id"])
-            QTimer.singleShot(0, self._fill_tools)
+            try:
+                err = mcp_catalog.install_runtime(srv) if runtime else ""
+                if err:
+                    self.mcp_catalog_finished.emit(srv.name, err)
+                    return
+                entry = mcp_catalog.add(srv, value)
+                _, err = mcp_client.manager.refresh(entry["id"])
+                self.mcp_catalog_finished.emit(srv.name, err)
+            except Exception as exc:
+                self.mcp_catalog_finished.emit(srv.name, str(exc))
 
         threading.Thread(target=go, daemon=True).start()
+
+    def _catalog_finished(self, name: str, error: str) -> None:
+        if self.pages.currentWidget() is self.tools_page:
+            self._fill_tools()
+        if error:
+            QMessageBox.warning(self, f"{name} connection", f"Buddy could not complete the connection. Check the setup and try again.\n\n{error}")
 
     def _add_mcp_dialog(self) -> None:
         dlg = QDialog(self)

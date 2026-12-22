@@ -22,6 +22,7 @@ class CatalogServer:
     headers: dict = field(default_factory=dict)
     ask: str = ""                         # "folder" or "token": what the user must supply
     ask_label: str = ""
+    setup_url: str = ""
 
 
 CATALOG: tuple[CatalogServer, ...] = (
@@ -41,6 +42,17 @@ CATALOG: tuple[CatalogServer, ...] = (
     CatalogServer("git", "Git", "Reads history, diffs and branches of a Git repository.", "code",
                   "uvx", ("mcp-server-git", "--repository", "{input}"),
                   ask="folder", ask_label="Git repository folder"),
+    CatalogServer("supabase", "Supabase", "Connect a Supabase project with a scoped access token. Database SQL is read-only by default.", "database",
+                  url="https://mcp.supabase.com/mcp?read_only=true", headers={"Authorization": "Bearer {input}"},
+                  ask="token", ask_label="Supabase personal access token", setup_url="https://supabase.com/docs/guides/ai-tools/mcp"),
+    CatalogServer("vercel", "Vercel", "Deployments, projects and logs. Browser sign-in requires OAuth support, which is not yet built into Buddy.", "globe",
+                  ask="guide", setup_url="https://vercel.com/docs/agent-resources/vercel-mcp"),
+    CatalogServer("gmail", "Gmail", "Search and manage Gmail. Google sign-in requires OAuth support, which is not yet built into Buddy.", "globe",
+                  ask="guide", setup_url="https://developers.google.com/workspace/guides/configure-mcp-servers/"),
+    CatalogServer("google_calendar", "Google Calendar", "Calendar access requires Google OAuth setup.", "calendar",
+                  ask="guide", setup_url="https://developers.google.com/workspace/guides/configure-mcp-servers/"),
+    CatalogServer("google_drive", "Google Drive", "Drive access requires Google OAuth setup.", "folder",
+                  ask="guide", setup_url="https://developers.google.com/workspace/guides/configure-mcp-servers/"),
     CatalogServer("github", "GitHub", "Issues, pull requests and code on GitHub.", "code",
                   url="https://api.githubcopilot.com/mcp/", headers={"Authorization": "Bearer {input}"},
                   ask="token", ask_label="GitHub personal access token"),
@@ -104,6 +116,10 @@ def install_runtime(server: CatalogServer) -> str:
 
 def add(server: CatalogServer, user_input: str = "") -> dict:
     fill = lambda s: s.replace("{input}", user_input)  # noqa: E731
+    if server.ask == "guide":
+        raise ValueError("This service requires OAuth support. Open its setup guide instead.")
+    if server.ask == "token" and not user_input.strip():
+        raise ValueError("An access token is required.")
     if server.url:
         cfg = {"transport": "http", "url": server.url, "headers": {k: fill(v) for k, v in server.headers.items()}}
     else:

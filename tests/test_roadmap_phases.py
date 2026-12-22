@@ -466,3 +466,26 @@ def test_build_session_id_rejects_paths():
     import web_builder
     with pytest.raises(ValueError):
         web_builder.get_build_session("../other")
+
+
+def test_geometric_creatures_dot_eyes_and_color_mixes():
+    from PyQt6.QtWidgets import QApplication
+    import mascot
+
+    app = QApplication.instance() or QApplication([])
+    assert mascot.FAMILIES == 9
+    assert len(mascot.COLOR_MIXES) >= 9
+
+    # Resolve named mix, pipe-delimited mix, and single hex color
+    c1, c2, c3 = mascot.resolve_color_mix("Electric Gold")
+    assert c1.name().lower() == "#ffe45e"
+    assert c3.name().lower() == "#231b15"
+
+    p1, p2, p3 = mascot.resolve_color_mix("#ff0055|#222222|#ffffff")
+    assert p1.name().lower() == "#ff0055"
+    assert p2.name().lower() == "#222222"
+
+    # Render pixmap for all 9 creature families without error
+    for i in range(mascot.FAMILIES):
+        pm = mascot.mascot_pixmap(f"creature-{i}", mascot.COLOR_MIXES[i][0], 48)
+        assert not pm.isNull()

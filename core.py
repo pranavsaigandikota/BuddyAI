@@ -74,6 +74,8 @@ class Settings:
     screen_enabled: bool = True
     tts_enabled: bool = True
     wake_word_required: bool = True
+    reply_style: str = "balanced"
+    app_palette: str = "olive"
     wake_phrase: str = ""
     sfx_enabled: bool = True
     voice: str = "butcher"        # assets/voices/<voice>.wav

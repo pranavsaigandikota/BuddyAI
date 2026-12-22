@@ -1,8 +1,7 @@
-"""Animated bot characters: organic bodies with bar eyes.
+"""Animated geometric bot creatures: 9 polygon/circle families, 2 dot eyes following the mouse, and color mixes.
 
-Idle, a character follows the pointer and blinks. Working, its body bounces, sways or squashes
-(by body family), morphs slightly and glows, while its eyes dart around. One shared timer drives
-every visible character so many on screen stay cheap.
+Idle, a creature tracks the mouse cursor with its 2 dot eyes and blinks naturally.
+Working, its body bounces/sways/pulses and glows while its eyes dart around.
 """
 from __future__ import annotations
 
@@ -11,15 +10,31 @@ import time
 import weakref
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPixmap, QRadialGradient
+from PyQt6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
 from PyQt6.QtWidgets import QWidget
 
 PAGE = QColor("#0A0A0A")
 WORKING: set[str] = set()  # identities whose characters animate as working
 
 VIEW = 120.0
-EYE_W, EYE_H, EYE_CX = 7.0, 24.0, 10.5
-FAMILIES = 10
+EYE_R = 4.6
+EYE_CX = 11.5
+EYE_CY = -4.0
+FAMILIES = 9
+
+# Curated multi-color mixes: (name, primary, secondary, outline/detail)
+COLOR_MIXES: list[tuple[str, str, str, str]] = [
+    ("Lavender Dusk", "#B5A3D1", "#E28A8A", "#6D6287"),
+    ("Electric Gold", "#FFE45E", "#FFF099", "#231B15"),
+    ("Forest Origami", "#6EC071", "#2D8A3E", "#1E5E2A"),
+    ("Honeycomb", "#FFD43B", "#F59E42", "#D8E2EA"),
+    ("Wool & Oak", "#9E7647", "#6E5239", "#E5C185"),
+    ("Crystal Glacier", "#5C83D6", "#F7F39A", "#4A4E54"),
+    ("Frost Dome", "#D8E5F0", "#9BD6FA", "#53CBEB"),
+    ("Crimson Wing", "#E62E5C", "#423B40", "#1F1B1E"),
+    ("Ember Pot", "#8C1C13", "#FFC845", "#1E1E1E"),
+    ("Neon Mint", "#34D399", "#1E293B", "#A7F3D0"),
+]
 
 
 def identity_seed(identity: str) -> int:
@@ -31,80 +46,37 @@ def identity_seed(identity: str) -> int:
     return abs(h)
 
 
-def _ring(n: int, radius) -> list[tuple[float, float]]:
-    out = []
-    for i in range(n):
-        a = i / n * math.pi * 2
-        r = radius(a)
-        out.append((math.cos(a) * r, math.sin(a) * r))
-    return out
+def resolve_color_mix(color_spec: str, seed: int = 0) -> tuple[QColor, QColor, QColor]:
+    """Resolve a hex color, mix name, or 'primary|secondary|outline' string into 3 QColors."""
+    spec = (color_spec or "").strip()
+    if "|" in spec:
+        parts = [p.strip() for p in spec.split("|") if p.strip()]
+        c1 = QColor(parts[0])
+        c2 = QColor(parts[1]) if len(parts) > 1 else c1.lighter(130)
+        c3 = QColor(parts[2]) if len(parts) > 2 else c1.darker(150)
+        return c1, c2, c3
+    for name, p, s, o in COLOR_MIXES:
+        if spec.lower() == name.lower():
+            return QColor(p), QColor(s), QColor(o)
+    base = QColor(spec) if spec.startswith("#") else QColor(COLOR_MIXES[seed % len(COLOR_MIXES)][1])
+    if not base.isValid():
+        base = QColor("#60A5FA")
+    h, s, v, _ = base.getHsv()
+    sec = QColor.fromHsv((h + 38) % 360, max(40, min(255, int(s * 0.85))), min(255, int(v * 1.15)))
+    out = QColor.fromHsv((h + 180) % 360 if s < 60 else h, min(255, int(s * 1.1)), max(35, int(v * 0.45)))
+    return base, sec, out
 
 
-def _squircle() -> list[tuple[float, float]]:
-    out = []
-    for i in range(32):
-        a = i / 32 * math.pi * 2
-        x, y = math.cos(a), math.sin(a)
-        out.append((math.copysign(math.sqrt(abs(x)), x) * 46, math.copysign(math.sqrt(abs(y)), y) * 43))
-    return out
+def _poly(pts: list[tuple[float, float]]) -> QPolygonF:
+    return QPolygonF([QPointF(x, y) for x, y in pts])
 
 
-TEMPLATES: list[list[tuple[float, float]]] = [
-    [(-43, 22), (-51, 16), (-53, 6), (-49, -4), (-40, -12), (-30, -13), (-27, -24), (-18, -34), (-6, -36), (4, -32),
-     (12, -42), (25, -45), (37, -38), (43, -27), (42, -17), (51, -11), (56, 0), (54, 12), (46, 20), (30, 24), (0, 25),
-     (-29, 25)],
-    [(0, -52), (12, -35), (28, -17), (39, 2), (42, 21), (34, 38), (19, 49), (0, 52), (-19, 49), (-34, 38), (-42, 21),
-     (-39, 2), (-28, -17), (-12, -35)],
-    [(-42, -23), (-27, -40), (-7, -46), (14, -40), (33, -27), (46, -8), (46, 14), (35, 34), (14, 46), (-8, 46),
-     (-29, 38), (-43, 21), (-48, 0)],
-    _ring(40, lambda a: 44 + math.cos(a * 5) * 5),
-    _ring(36, lambda a: 43 + math.cos(a * 6) * 7),
-    _squircle(),
-    [(0, 48), (-14, 36), (-32, 20), (-45, 0), (-43, -20), (-29, -36), (-10, -39), (0, -27), (10, -39), (29, -36),
-     (43, -20), (45, 0), (32, 20), (14, 36)],
-    [(-48, 35), (-38, 22), (-34, -8), (-27, -31), (-12, -44), (0, -48), (12, -44), (27, -31), (34, -8), (38, 22),
-     (48, 35), (26, 42), (0, 44), (-26, 42)],
-    [(-45, -19), (-28, -38), (-4, -46), (22, -41), (42, -25), (49, -2), (42, 23), (22, 42), (-4, 47), (-29, 38),
-     (-46, 18), (-50, 0)],
-    [(-50, 0), (-45, -20), (-30, -38), (0, -48), (30, -38), (45, -20), (50, 0), (35, 10), (18, 12), (16, 38), (0, 46),
-     (-16, 38), (-18, 12), (-35, 10)],
-]
-
-_points_cache: dict[tuple[int, float], list[tuple[float, float]]] = {}
-
-
-def body_points(seed: int, phase_offset: float = 0.0) -> list[tuple[float, float]]:
-    key = (seed, phase_offset)
-    if key in _points_cache:
-        return _points_cache[key]
-    phase = (seed % 360) * math.pi / 180 + phase_offset
-    family = seed % FAMILIES
-    xs = 1 + math.sin(phase) * 0.035
-    ys = 1 + math.cos(phase) * 0.025
-    shear = math.sin(phase * 1.7) * 0.025
-    pts = [(x * xs + y * shear, y * ys) for x, y in TEMPLATES[family]]
-    for _ in range(1 if 3 <= family <= 5 else 2):
-        nxt = []
-        for i, (x, y) in enumerate(pts):
-            x2, y2 = pts[(i + 1) % len(pts)]
-            nxt.append((x * 0.75 + x2 * 0.25, y * 0.75 + y2 * 0.25))
-            nxt.append((x * 0.25 + x2 * 0.75, y * 0.25 + y2 * 0.75))
-        pts = nxt
-    _points_cache[key] = pts
-    return pts
-
-
-def smooth_path(pts: list[tuple[float, float]]) -> QPainterPath:
-    n = len(pts)
-    path = QPainterPath(QPointF(*pts[0]))
-    for i in range(n):
-        bx, by = pts[(i - 1) % n]
-        cx, cy = pts[i]
-        nx, ny = pts[(i + 1) % n]
-        ax, ay = pts[(i + 2) % n]
-        path.cubicTo(cx + (nx - bx) / 6, cy + (ny - by) / 6, nx - (ax - cx) / 6, ny - (ay - cy) / 6, nx, ny)
-    path.closeSubpath()
-    return path
+def _reg_poly(cx: float, cy: float, r: float, sides: int, rot_deg: float = 0.0) -> QPolygonF:
+    pts = []
+    for i in range(sides):
+        a = math.radians(rot_deg + i * (360.0 / sides))
+        pts.append((cx + math.cos(a) * r, cy + math.sin(a) * r))
+    return _poly(pts)
 
 
 def _kf(frames, t: float) -> tuple[float, ...]:
@@ -120,7 +92,6 @@ def _loop(*frames):
     return list(frames) + [(1.0, frames[0][1])]
 
 
-# body: (tx, ty, sx, sy, rotation°)
 _FLOAT = (1.8, _loop((0, (0, 2, 1.02, 1, 0)), (0.5, (0, -3, 0.98, 1, 0))))
 _STRETCH = (1.35, _loop((0, (0, 2, 1.04, 0.96, 0)), (0.5, (0, -3, 0.96, 1.05, 0))))
 _SWAY = (1.6, _loop((0, (-1, 0, 1, 1, -3)), (0.5, (1, 0, 1, 1, 3))))
@@ -128,9 +99,8 @@ _TURN = (2.4, _loop((0, (0, 0, 0.98, 0.98, -4)), (0.5, (0, 0, 1.04, 1.04, 4))))
 _SQUASH = (1.35, _loop((0, (0, 0, 1.04, 0.96, 0)), (0.5, (0, 0, 0.96, 1.04, 0))))
 _PULSE = (1.1, _loop((0, (0, 0, 0.96, 0.96, 0)), (0.45, (0, 0, 1.06, 1.06, 0))))
 _RING = (1.35, _loop((0, (0, 0, 1, 1, -4)), (0.35, (0, 0, 1, 1, 5)), (0.65, (0, 0, 1, 1, -3))))
-BODY_MOTION = {0: _FLOAT, 1: _STRETCH, 2: _SWAY, 8: _SWAY, 3: _TURN, 4: _TURN, 5: _SQUASH, 9: _SQUASH, 6: _PULSE, 7: _RING}
+BODY_MOTION = {0: _FLOAT, 1: _STRETCH, 2: _SWAY, 3: _FLOAT, 4: _SQUASH, 5: _TURN, 6: _FLOAT, 7: _PULSE, 8: _RING}
 
-# eyes: (tx %, ty %, sx, sy), duration, delay
 EYE_LOOPS = [
     (6.6, 0.0, _loop((0, (-9, 1, 1, 0.94)), (0.18, (9, -2, 1, 1.04)), (0.34, (0, -8, 1.08, 1.08)),
                      (0.48, (0, 0, 1.12, 0.82)), (0.51, (0, 0, 1.05, 0.08)), (0.54, (0, 0, 1.12, 0.9)),
@@ -157,12 +127,12 @@ def contrast(a: QColor, b: QColor) -> float:
 
 
 def eye_color(body: QColor) -> QColor:
-    return QColor("#F5F5F5") if contrast(body, QColor("#000000")) < 2 else PAGE
+    return QColor("#F8FAFC") if contrast(body, QColor("#111111")) < 2.2 else QColor("#111111")
 
 
 def bubble_color(hex_color: str) -> str:
-    """The bot's hue, darkened until white text on it reads comfortably."""
-    base = QColor(hex_color)
+    """The bot's primary hue, darkened until white text on it reads comfortably."""
+    base, _, _ = resolve_color_mix(hex_color)
     for k in range(21):
         f = 1 - k * 0.04
         c = QColor(int(base.red() * f), int(base.green() * f), int(base.blue() * f))
@@ -177,12 +147,112 @@ def blink_scale(seed: int, now: float) -> float:
     return max(0.08, abs(t - 0.07) / 0.07) if t < 0.14 else 1.0
 
 
+def _draw_creature(p: QPainter, family: int, c1: QColor, c2: QColor, c3: QColor) -> tuple[float, float]:
+    """Draw one of the 9 geometric creature silhouettes and return its (eye_center_x, eye_center_y)."""
+    p.setPen(Qt.PenStyle.NoPen)
+
+    if family == 0:
+        # Twin Octagons
+        p.setPen(QPen(c3, 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(c1)
+        p.drawPolygon(_reg_poly(26, -14, 18, 8, 22.5))
+        p.drawPolygon(_reg_poly(-12, 6, 30, 8, 22.5))
+        p.setBrush(c2)
+        p.drawPolygon(_poly([(-26, 18), (-12, 13), (2, 18), (-12, 21)]))
+        return -12.0, 2.0
+
+    if family == 1:
+        # Spark Ears (circle + 2 diamond ears)
+        p.setPen(QPen(c3, 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(c1)
+        p.drawPolygon(_poly([(-38, -42), (-14, -30), (-16, -8), (-34, -14)]))
+        p.drawPolygon(_poly([(38, -42), (14, -30), (16, -8), (34, -14)]))
+        p.drawEllipse(QPointF(0, 12), 26, 26)
+        return 0.0, 10.0
+
+    if family == 2:
+        # Origami Bird
+        p.setBrush(c2)
+        p.drawPolygon(_poly([(-14, -38), (18, -28), (48, -2), (14, -22)]))
+        p.setBrush(c1)
+        p.drawPolygon(_poly([(-16, -42), (-4, -30), (-18, -16), (-28, -26)]))
+        p.drawPolygon(_poly([(-14, -26), (-2, -26), (12, 42), (-16, 44)]))
+        return -12.0, -28.0
+
+    if family == 3:
+        # Hex Bee (wings + bordered hexagon + antenna)
+        p.setBrush(c3)
+        p.drawRoundedRect(QRectF(-48, -20, 34, 15), 7.5, 7.5)
+        p.drawRoundedRect(QRectF(14, -20, 34, 15), 7.5, 7.5)
+        p.setPen(QPen(c2, 5.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(c1)
+        p.drawPolygon(_reg_poly(0, 8, 30, 6, 30.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#1F2937"))
+        p.drawPolygon(_poly([(-16, -34), (-11, -34), (-4, -16), (-9, -14)]))
+        return 0.0, 6.0
+
+    if family == 4:
+        # Fluffy Ram (horns + pentagon body + scalloped cloud head)
+        p.setBrush(c3)
+        p.drawPolygon(_poly([(-44, -6), (-20, -14), (-18, -4), (-38, 0)]))
+        p.drawPolygon(_poly([(44, -6), (20, -14), (18, -4), (38, 0)]))
+        p.setBrush(c1)
+        p.drawPolygon(_poly([(-18, -24), (24, -32), (38, 0), (26, 36), (-18, 36)]))
+        p.setBrush(c2)
+        cloud = QPainterPath()
+        for i in range(14):
+            a = i / 14 * math.pi * 2
+            cloud.addEllipse(QPointF(-6 + math.cos(a) * 18, -4 + math.sin(a) * 17), 9, 9)
+        cloud.addEllipse(QPointF(-6, -4), 19, 18)
+        p.drawPath(cloud)
+        return -6.0, -4.0
+
+    if family == 5:
+        # Crystal Antler
+        p.setBrush(c3)
+        p.drawPolygon(_poly([(-26, 18), (0, 12), (26, 22), (16, 42), (-20, 42)]))
+        p.setBrush(c1)
+        p.drawPolygon(_poly([(0, -10), (24, 34), (0, 26), (-24, 34)]))
+        p.setBrush(c2)
+        p.drawPolygon(_poly([(0, -6), (-32, -38), (-16, -32), (0, -14), (16, -32), (32, -38)]))
+        return 0.0, 12.0
+
+    if family == 6:
+        # Frost Dome
+        p.setBrush(c1)
+        p.drawRoundedRect(QRectF(-28, -14, 52, 54), 18, 18)
+        p.setBrush(c2)
+        p.drawChord(QRectF(-24, -40, 48, 42), 0, 180 * 16)
+        p.setBrush(c3)
+        p.drawRoundedRect(QRectF(-34, -22, 68, 7), 3.5, 3.5)
+        return 0.0, 6.0
+
+    if family == 7:
+        # Winged Orb
+        p.setBrush(c2)
+        p.drawPolygon(_poly([(-12, -38), (-42, -4), (-38, 44), (-22, 12)]))
+        p.drawPolygon(_poly([(10, -28), (44, 0), (32, 32), (16, 4)]))
+        p.setBrush(c1)
+        p.drawEllipse(QPointF(0, 4), 24, 24)
+        return 0.0, 4.0
+
+    # family == 8: Flame Pot
+    p.setBrush(c2)
+    p.drawPolygon(_poly([(-4, -10), (-6, -42), (6, -32), (4, -10)]))
+    p.setBrush(c1)
+    p.drawPolygon(_poly([(-22, 0), (0, -14), (22, 0), (16, 36), (-16, 36)]))
+    p.setBrush(c3)
+    p.drawRoundedRect(QRectF(-40, -6, 80, 6.5), 3.2, 3.2)
+    return 0.0, 12.0
+
+
 def paint_mascot(p: QPainter, rect: QRectF, identity: str, color: str, working: bool,
-                 now: float | None = None, gaze: tuple[float, float] = (0.0, 0.0)) -> None:
+                 now: float | None = None, gaze: tuple[float, float] = (0.0, 0.0), happy: bool = False) -> None:
     now = time.monotonic() if now is None else now
     seed = identity_seed(identity or "agent")
     family = seed % FAMILIES
-    body = QColor(color)
+    c1, c2, c3 = resolve_color_mix(color, seed)
     unit = rect.width() / VIEW
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -193,51 +263,49 @@ def paint_mascot(p: QPainter, rect: QRectF, identity: str, color: str, working: 
 
     if working:
         glow = QRadialGradient(QPointF(0, 0), 62)
-        g = QColor(body)
+        g = QColor(c1)
         g.setAlpha(120)
         glow.setColorAt(0.55, g)
         g.setAlpha(0)
         glow.setColorAt(1.0, g)
         p.setBrush(glow)
         p.drawEllipse(QPointF(0, 0), 62, 62)
-        morph_ms = 4800 + (seed % 24) * 100
-        m = 0.5 - 0.5 * math.cos(2 * math.pi * (((now + phase_s) * 1000) % morph_ms) / morph_ms)
-        a, b = body_points(seed), body_points(seed, 0.42)
-        pts = [(x1 + (x2 - x1) * m, y1 + (y2 - y1) * m) for (x1, y1), (x2, y2) in zip(a, b)]
         dur, frames = BODY_MOTION[family]
         tx, ty, sx, sy, rot = _kf(frames, ((now + phase_s) % dur) / dur)
     else:
-        pts = body_points(seed)
-        tx, ty, sx, sy, rot = gaze[0] * 2, gaze[1] * 2, 1, 1, 0
-    path = smooth_path(pts)
+        tx, ty, sx, sy, rot = gaze[0] * 1.8, gaze[1] * 1.8, 1.0, 1.0, 0.0
 
-    if not working:
-        p.save()
-        p.translate(tx, ty + 2.5)
-        p.setBrush(QColor(0, 0, 0, 90))
-        p.drawPath(path)
-        p.restore()
     p.save()
     p.translate(tx, ty)
-    p.rotate(rot)
-    p.scale(sx, sy)
-    p.setBrush(body)
-    p.drawPath(path)
-    p.restore()
+    p.rotate((now * 65.0) % 360 if working else rot)
+    p.scale(0.72 if working else sx, 0.72 if working else sy)
+    ecx, ecy = _draw_creature(p, family, c1, c2, c3)
 
+    # Eyes share the creature transform so they rotate with its face.
     p.save()
     if working:
         dur, delay, frames = EYE_LOOPS[seed % 4]
         ex, ey, esx, esy = _kf(frames, ((now + delay + phase_s) % dur) / dur)
-        ex, ey = ex / 100 * VIEW * 0.5, ey / 100 * VIEW * 0.5
+        ex, ey = ex / 100 * VIEW * 0.4, ey / 100 * VIEW * 0.4
     else:
-        ex, ey, esx, esy = gaze[0] * 7, gaze[1] * 6, 1.0, blink_scale(seed, now)
-    p.translate(ex, ey)
-    p.rotate((seed % 9) - 4)
+        ex, ey, esx, esy = gaze[0] * 7.5, gaze[1] * 6.5, 1.0, blink_scale(seed, now)
+
+    p.translate(ecx + ex, ecy + ey)
     p.scale(esx, esy)
-    p.setBrush(eye_color(body))
-    for cx in (-EYE_CX, EYE_CX):
-        p.drawRoundedRect(QRectF(cx - EYE_W / 2, -EYE_H / 2, EYE_W, EYE_H), EYE_W / 2, EYE_W / 2)
+    ec = eye_color(c1)
+    if happy:
+        pen = QPen(ec, 3.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for cx in (-EYE_CX, EYE_CX):
+            p.drawLine(QPointF(cx - 4, 2), QPointF(cx, -2))
+            p.drawLine(QPointF(cx, -2), QPointF(cx + 4, 2))
+    else:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ec)
+        for cx in (-EYE_CX, EYE_CX):
+            p.drawEllipse(QPointF(cx, 0.0), EYE_R, EYE_R)
+    p.restore()
     p.restore()
     p.restore()
 
@@ -281,7 +349,7 @@ def _register(w: QWidget) -> None:
 
 
 class Mascot(QWidget):
-    """A live character for one bot. Working state comes from ``WORKING`` or ``force_working``."""
+    """A live geometric creature for one bot with 2 dot eyes tracking the cursor."""
 
     def __init__(self, identity: str, color: str, size: int = 28, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -290,6 +358,7 @@ class Mascot(QWidget):
         self.force_working = False
         self._gaze = [0.0, 0.0]
         self._animating = False
+        self._hovered = False
         self.setFixedSize(size, size)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         _register(self)
@@ -312,23 +381,27 @@ class Mascot(QWidget):
         self._gaze[0] += step_x
         self._gaze[1] += step_y
         animating = self.working or blink_scale(identity_seed(self.identity or "agent"), now) < 1.0
-        changed = animating or self._animating or abs(step_x) + abs(step_y) > 0.002
+        hovered = self.rect().contains(self.mapFromGlobal(cursor))
+        hover_changed = hovered != self._hovered
+        self._hovered = hovered
+        changed = animating or self._animating or hover_changed or abs(step_x) + abs(step_y) > 0.002
         self._animating = animating
         return changed
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
-        paint_mascot(p, QRectF(self.rect()), self.identity, self.body_color, self.working, gaze=tuple(self._gaze))
+        paint_mascot(p, QRectF(self.rect()), self.identity, self.body_color, self.working, gaze=tuple(self._gaze), happy=self._hovered)
         p.end()
 
 
 class GroupMascot(QWidget):
-    """Two or three member characters huddled together."""
+    """Two or three member creatures huddled together."""
 
     def __init__(self, members: list[tuple[str, str]], size: int = 28, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.members = members
         self._animating = False
+        self._hovered = False
         self.setFixedSize(size, size)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         _register(self)
@@ -337,9 +410,11 @@ class GroupMascot(QWidget):
         self.members = members
         self.update()
 
-    def _advance(self, _cursor, _now: float) -> bool:
+    def _advance(self, cursor, _now: float) -> bool:
         animating = any(ident in WORKING for ident, _ in self.members[:3])
-        changed, self._animating = animating or self._animating, animating
+        hovered = self.rect().contains(self.mapFromGlobal(cursor))
+        changed = animating or self._animating or hovered != self._hovered
+        self._hovered, self._animating = hovered, animating
         return changed
 
     def paintEvent(self, _e) -> None:
@@ -352,12 +427,12 @@ class GroupMascot(QWidget):
             p.setBrush(QColor(245, 245, 245, 30))
             p.drawEllipse(QRectF(s * 0.1, s * 0.1, s * 0.8, s * 0.8))
         elif len(members) == 1:
-            paint_mascot(p, QRectF(0, 0, s, s), members[0][0], members[0][1], members[0][0] in WORKING)
+            paint_mascot(p, QRectF(0, 0, s, s), members[0][0], members[0][1], members[0][0] in WORKING, happy=self._hovered)
         elif len(members) == 2:
             for (ident, col), (x, y) in zip(members, ((0, 0), (s * 0.4, s * 0.4))):
-                paint_mascot(p, QRectF(x, y, s * 0.6, s * 0.6), ident, col, ident in WORKING)
+                paint_mascot(p, QRectF(x, y, s * 0.6, s * 0.6), ident, col, ident in WORKING, happy=self._hovered)
         else:
             spots = ((s * 0.2, 0), (0, s * 0.45), (s * 0.45, s * 0.45))
             for (ident, col), (x, y) in zip(members, spots):
-                paint_mascot(p, QRectF(x, y, s * 0.56, s * 0.56), ident, col, ident in WORKING)
+                paint_mascot(p, QRectF(x, y, s * 0.56, s * 0.56), ident, col, ident in WORKING, happy=self._hovered)
         p.end()

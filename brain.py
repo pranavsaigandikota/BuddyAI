@@ -158,6 +158,18 @@ LONG_FORM = re.compile(
     r"what does (this|that|it) say|go on|keep going|don'?t stop)\b",
     re.I,
 )
+CODING_REPLY = re.compile(
+    r"\b(?:code|coding|debug|refactor|implement|algorithm|function|class|snippet|"
+    r"python|javascript|typescript|sql|powershell|traceback|stack trace|unit tests?)\b|```", re.I,
+)
+
+
+def wants_detail(text: str, style: str = "balanced") -> bool:
+    if re.search(r"^\s*(?:briefly|quick answer|in one sentence|short answer)\b", text, re.I):
+        return False
+    return style == "detailed" or bool(LONG_FORM.search(text) or CODING_REPLY.search(text))
+
+
 # Creative / spoken long answers vs typing into a PC field (still an action to hold).
 TYPE_INTO = re.compile(
     r"\b(type|write|insert|paste|put)\b.{0,50}\b(into|in(to)? (the |my |this |that )?"
@@ -481,9 +493,9 @@ class Brain:
                 self._speak_now(reply, turn_id)
 
             user_text = text + (f"\n[Attached: {img_note}]" if img_note else "")
-            long_form = bool(LONG_FORM.search(text))
+            long_form = wants_detail(text, settings.reply_style)
             directive = ("The user wants something long: give the COMPLETE story/text/explanation, as long as it needs, "
-                         "in natural spoken prose. Don't shorten, summarise or stop early." if long_form else "")
+                         "in the requested format, including complete code when asked. Avoid filler." if long_form else "")
             tool_calls_used = 0
             resamples = 0
             continuations = 0

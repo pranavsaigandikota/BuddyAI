@@ -18,6 +18,8 @@ Local models handle chat, speech, and screen analysis on supported hardware. Bro
 
 ## Engineering updates
 
+- **Geometric creature icons with mouse-tracking dot eyes & color mixes (`mascot.py`, `workspace_ui.py`)**: 9 geometric polygon/circle creature families with 2 circular dot eyes that follow the cursor, plus curated and custom 3-tone color mixes in the inspector.
+
 - **Unified safety gate, file undo & durable receipts (`safety_gate.py`)**: Workspace and selected JARVIS paths use a shared gate, SQLite receipts, and run records. Workspace file undo checks post-action state before restoring. Full browser coverage and crash-safe replay remain release blockers.
 - **Workspace approvals (`pc_tools.py`)**: Registered read-only tools can run without prompting. File mutations, PowerShell, and MCP calls require explicit approval.
 - **Provenance checks inspired by CaMeL (`safety_gate.py`)**: Web, file, and MCP outputs are tagged as untrusted provenance so external content can inform a task but can never authorize an action.
@@ -35,7 +37,7 @@ Local models handle chat, speech, and screen analysis on supported hardware. Bro
 
 ## Assistant settings
 
-Open **Tools & MCP → Assistant settings** to choose a wake word or phrase. Select a speaking voice or drop a clear 3–12 second clip to import a voice locally. Import requires FFmpeg, local speech recognition, and a supported NVIDIA GPU running F5-TTS. Use clips with the speaker’s permission. Buddy saves imported reference audio and its transcript under `data/voice_clips/`.
+Open **Settings** from the Workspace sidebar to choose a wake word or phrase, change Buddy’s creature color mix, or set reply length. Balanced replies are short for everyday queries and allow complete code and detailed explanations. Select a speaking voice or drop a clear 3–12 second clip to import a voice locally. Import requires FFmpeg, local speech recognition, and a supported NVIDIA GPU running F5-TTS. Use clips with the speaker’s permission. Buddy saves imported reference audio and its transcript under `data/voice_clips/`.
 
 ## What it does
 

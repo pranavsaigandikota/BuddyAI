@@ -28,11 +28,13 @@ RESEARCH_FILE = DATA_DIR / "research.json"
 DEFAULT_REASONING_MODEL = "gpt-oss:20b"
 DEFAULT_CODING_MODEL = "qwen3-coder:30b"
 DEFAULT_CTX = RESEARCH_CTX = LLM.num_ctx
+DEFAULT_WORK_DIR = Path.home() / "Documents" / "BuddyAI Workspace"
+
 VRAM_CAP_MIB = 13500  # stay comfortably below 14 GB with breathing room
 
 TOOLS_PROMPT = """You run locally on the user's own Windows PC with full access to this machine and the web.
 You have tools to list folders, find, read, create, edit, move and delete files, search inside files, run PowerShell commands, open apps or URLs, search the web, read web pages, and use any connected MCP tools.
-When the user asks you to inspect, build, fix, run, install, open, or research anything, use your tools directly instead of saying you can't or asking them to paste files. Paths like C:\\... are on this PC. The user's home folder is {home}.
+When the user asks you to inspect, build, fix, run, install, open, or research anything, use your tools directly instead of saying you can't or asking them to paste files. Paths like C:\\... are on this PC. The user's home folder is {home}. Unless the user specifies another location, create and edit work under {workspace}.
 For a project folder: list it, read the README and main files, then act or answer from what you read.
 When building a website, web app, or backend: design the palette/typography first (no purple-pink AI gradients, sparkle/emoji tiles, or dead '#' links), build a real working backend (FastAPI/Express + SQLite) wired to the frontend, and run audit_website (>= 18/24) and verify_backend before finishing."""
 
@@ -311,7 +313,7 @@ def describe(name: str, args: dict) -> str:
 
 def _path(raw: str) -> Path:
     p = Path(os.path.expandvars(os.path.expanduser((raw or "").strip().strip('"'))))
-    return p if p.is_absolute() else Path.home() / p
+    return p if p.is_absolute() else DEFAULT_WORK_DIR / p
 
 
 def _walk(root: Path, deadline: float):
@@ -435,7 +437,7 @@ def delete_path(path: str) -> str:
 
 
 def find_files(name: str, folder: str = "") -> str:
-    root = _path(folder) if folder else Path.home()
+    root = _path(folder) if folder else DEFAULT_WORK_DIR
     pattern = name if any(c in name for c in "*?[") else f"*{name}*"
     hits, deadline = [], time.monotonic() + 12
     for dirpath, dirnames, filenames in _walk(root, deadline):
@@ -468,9 +470,11 @@ def search_text(query: str, folder: str) -> str:
 
 
 def run_powershell(command: str, cwd: str = "") -> str:
-    work_dir = _path(cwd) if cwd else Path.home()
+    work_dir = _path(cwd) if cwd else DEFAULT_WORK_DIR
+    if not cwd:
+        work_dir.mkdir(parents=True, exist_ok=True)
     if not work_dir.is_dir():
-        work_dir = Path.home()
+        return f"Working folder not found: {work_dir}"
     try:
         if os.name == "nt":
             cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
