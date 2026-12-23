@@ -76,6 +76,13 @@ def save(**changes) -> dict:
 
 
 def active() -> bool:
+    try:
+        from modes import mode_manager
+
+        if not mode_manager.policy().network_cloud_allowed:
+            return False
+    except Exception:
+        pass
     cfg = settings()
     return cfg["enabled"] and bool(cfg["api_key"] and cfg["base_url"] and cfg["model"])
 

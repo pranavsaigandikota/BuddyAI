@@ -552,7 +552,18 @@ def _client() -> httpx.AsyncClient:
                              follow_redirects=True, timeout=httpx.Timeout(12.0, connect=6.0))
 
 
+def _network_allowed() -> bool:
+    try:
+        from modes import mode_manager
+
+        return bool(mode_manager.policy().network_cloud_allowed)
+    except Exception:
+        return True
+
+
 def web_search(query: str) -> str:
+    if not _network_allowed():
+        return "Blocked: outbound web search is disabled in Regulated mode."
     async def go() -> str:
         async with _client() as c:
             urls, snippets = await howto._search(c, query)
@@ -562,6 +573,8 @@ def web_search(query: str) -> str:
 
 
 def read_webpage(url: str) -> str:
+    if not _network_allowed():
+        return "Blocked: outbound web access is disabled in Regulated mode."
     async def go() -> str:
         async with _client() as c:
             r = await c.get(url)

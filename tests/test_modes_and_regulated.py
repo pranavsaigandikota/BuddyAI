@@ -165,3 +165,15 @@ def test_dev_api_auth_secret_redaction_and_claims_docs(tmp_path: Path):
     legal = (ROOT / "docs/LEGAL_AND_CLAIMS.md").read_text(encoding="utf-8")
     assert "no telemetry" in priv.lower() and "no account" in priv.lower()
     assert "**does not claim**" in legal.lower()
+
+
+def test_regulated_mode_blocks_cloud_and_web_tools(tmp_path: Path):
+    import cloud_brain
+    import pc_tools
+
+    mgr = modes.ModeManager(config_path=tmp_path / "mode.json", data_root=tmp_path)
+    mgr.set_mode(modes.SetupMode.REGULATED)
+    with patch("modes.mode_manager", mgr):
+        assert cloud_brain.active() is False
+        assert "Blocked" in pc_tools.web_search("test query")
+        assert "Blocked" in pc_tools.read_webpage("https://example.com")

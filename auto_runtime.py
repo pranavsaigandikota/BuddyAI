@@ -601,6 +601,14 @@ def choose_auto_model(
             return None
         for cand in installed:
             if _same_model(cand, name):
+                try:
+                    from modes import mode_manager
+
+                    ok, _ = mode_manager.policy().is_model_allowed(cand)
+                    if not ok:
+                        return None
+                except Exception:
+                    pass
                 return cand
         return None
 
