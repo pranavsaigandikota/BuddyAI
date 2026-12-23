@@ -395,6 +395,9 @@ class StudyPage(QWidget):
         key = f"{deck_id}:{kind}"
         if key in self.jobs:
             return False
+        if not hasattr(self, "_study_work"):
+            self._study_work = {}
+        self._study_work[key] = work
         self.jobs[key] = first_status
         self._update_status()
 
@@ -434,6 +437,17 @@ class StudyPage(QWidget):
         self.jobs.pop(f"{deck_id}:{kind}", None)
         self._update_status()
         if isinstance(payload, dict) and payload.get("error"):
+            if "No chat model is installed" in payload["error"]:
+                import hw_setup
+                model = hw_setup.recommend_model(hw_setup.detect_specs()).chat_model
+                work = getattr(self, "_study_work", {}).get(f"{deck_id}:{kind}")
+                if work and QMessageBox.question(self, "Install a model", f"Study needs a chat model. Download the recommended {model} for this PC and retry?") == QMessageBox.StandardButton.Yes:
+                    def install_then_retry(status):
+                        status(f"Downloading {model}")
+                        hw_setup.pull_model(model, on_progress=lambda pct, msg: status(f"{msg} {pct}%" if pct >= 0 else msg))
+                        return work(status)
+                    self._start(kind, deck_id, "Preparing model", install_then_retry)
+                return
             if kind == "chat":
                 study.post_tutor_message(deck_id, f"\u26a0 Something went wrong: {payload['error']}")
             else:

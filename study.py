@@ -82,14 +82,43 @@ def delete_deck(deck_id: str) -> None:
 
 
 # ------------------------------------------------------------------ model helpers
-def _ollama_chat(body: dict, timeout: int = 300) -> dict:
-    from ollama_client import post_chat_sync
+def _study_model() -> str:
+    """Choose an installed chat model, honoring the resource monitor when possible."""
+    configured = pc_tools.chat_model()
+    try:
+        models = pc_tools._ollama("/api/tags").get("models", [])
+        installed = [m for m in models if m.get("name") and "embed" not in m["name"].lower()]
+        names = {m["name"] for m in installed}
+        selected = configured if configured in names else next(
+            (name for name in names if name.removesuffix(":latest") == configured.removesuffix(":latest")), ""
+        )
+        if not selected and installed:
+            selected = min(installed, key=lambda m: int(m.get("size") or float("inf")))["name"]
+        if not selected:
+            raise RuntimeError("No chat model is installed. Install one in Tools & MCP.")
+        import resource_monitor
+        candidate, _, _ = resource_monitor.monitor.effective_model(selected)
+        return candidate if candidate in names else selected
+    except (OSError, ValueError, KeyError) as exc:
+        raise RuntimeError(f"Could not check installed Ollama models: {exc}") from exc
 
-    return post_chat_sync(LLM.host, body, timeout=timeout).get("message") or {}
+
+def _ollama_chat(body: dict, timeout: int = 300) -> dict:
+    from ollama_client import OllamaError, post_chat_sync
+
+    try:
+        return post_chat_sync(LLM.host, body, timeout=timeout).get("message") or {}
+    except OllamaError as exc:
+        if "404" not in str(exc) and "not found" not in str(exc).lower():
+            raise
+        replacement = _study_model()
+        if replacement == body.get("model"):
+            raise
+        return post_chat_sync(LLM.host, {**body, "model": replacement}, timeout=timeout).get("message") or {}
 
 
 def _chat(system: str, user: str, fmt: dict | str | None = None, ctx: int | None = None, max_tokens: int = 4000) -> str:
-    model = pc_tools.chat_model()
+    model = _study_model()
     pc_tools.enforce_vram_budget(model)
     body: dict = {
         "model": model, "stream": False,
@@ -557,7 +586,7 @@ def tutor_chat(deck_id: str, user_text: str, current_question: dict | None = Non
     tools = pc_tools.all_tools() + TUTOR_TOOLS
     reply, quiz, gathered = "", None, ""
     for round_no in range(10):
-        model = pc_tools.chat_model()
+        model = _study_model()
         pc_tools.enforce_vram_budget(model)
         body = {"model": model, "stream": False, "messages": msgs,
                 "options": {"temperature": 0.4, "num_ctx": pc_tools.effective_ctx()}}

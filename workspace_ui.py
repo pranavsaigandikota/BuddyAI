@@ -1395,6 +1395,12 @@ class WorkspaceWindow(QWidget):
             picker.addItem(text, model_id)
         lay.addWidget(label("Choose your default fast chat model:", "caption"))
         lay.addWidget(picker)
+        preset_models = list(dict.fromkeys([rec.chat_model, rec.reasoning_model, rec.coding_model]))
+        presets = QCheckBox("Also install the recommended model set")
+        presets.setChecked(True)
+        presets.setToolTip("Download the recommended chat, reasoning, and coding models for this PC. Models can be large.")
+        lay.addWidget(presets)
+        lay.addWidget(label("Recommended set: " + ", ".join(preset_models) + ". Downloads may require substantial disk space.", "caption", wrap=True))
 
         vram_warn = label("", "caption", wrap=True)
         vram_warn.setStyleSheet("color: #f59e0b;")
@@ -1489,6 +1495,7 @@ class WorkspaceWindow(QWidget):
                 ok_btn.setEnabled(True)
                 skip_btn.setEnabled(True)
                 picker.setEnabled(True)
+                presets.setEnabled(True)
                 status_lbl.setText(f"Install failed: {err}")
 
         sig.prog.connect(_on_prog)
@@ -1496,19 +1503,24 @@ class WorkspaceWindow(QWidget):
 
         def _on_ok() -> None:
             chosen = picker.currentData()
-            if chosen in installed or f"{chosen}:latest" in installed:
+            wanted = list(dict.fromkeys([chosen] + (preset_models if presets.isChecked() else [])))
+            missing = [m for m in wanted if m not in installed and f"{m}:latest" not in installed]
+            if not missing:
                 _on_done(True, "")
                 return
             ok_btn.setEnabled(False)
             skip_btn.setEnabled(False)
             picker.setEnabled(False)
+            presets.setEnabled(False)
             bar.setRange(0, 0)
             bar.show()
             status_lbl.setText(f"Downloading {chosen}…")
 
             def _worker() -> None:
                 try:
-                    hw_setup.pull_model(chosen, on_progress=lambda p, s: sig.prog.emit(p, s))
+                    for model_name in missing:
+                        hw_setup.pull_model(model_name, on_progress=lambda p, s, m=model_name: sig.prog.emit(p, f"{m}: {s}"))
+                        installed.add(model_name)
                     sig.done.emit(True, "")
                 except Exception as exc:
                     sig.done.emit(False, str(exc))
