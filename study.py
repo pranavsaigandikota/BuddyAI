@@ -152,7 +152,8 @@ CHECKS_SCHEMA = {"type": "object", "required": ["items"], "properties": {
 QUESTIONS_SCHEMA = {"type": "object", "required": ["questions"], "properties": {
     "questions": _arr({"type": "object", "required": ["topic", "question", "options", "answer_index", "explanation"],
                        "properties": {"topic": _STR, "question": _STR, "options": _STRS,
-                                      "answer_index": {"type": "integer"}, "explanation": _STR}})}}
+                                      "answer_index": {"type": "integer"}, "explanation": _STR,
+                                      "option_explanations": _STRS}})}}
 
 
 def _json(system: str, user: str, schema: dict | None = None, max_tokens: int = 4000) -> dict:
@@ -453,7 +454,8 @@ def _clean_questions(raw_qs: list, fallback_topic: str) -> list[dict]:
             continue
         out.append({"id": f"q-{time.time_ns()}", "topic": str(q.get("topic") or fallback_topic).strip(),
                     "question": str(q["question"]).strip(), "options": opts, "answer_index": idx,
-                    "explanation": str(q.get("explanation") or "").strip()})
+                    "explanation": str(q.get("explanation") or "").strip(),
+                    "option_explanations": _strs(q.get("option_explanations"))})
     return out
 
 
@@ -472,7 +474,8 @@ def generate_quiz(deck_id: str, count: int = 6, focus: list[str] | None = None, 
     recent = [q["question"] for q in (deck.get("questions") or [])[-15:]]
     data = _json(
         'You write exam-style questions. Return JSON: {"questions": [{"topic": "...", "question": "...", '
-        '"options": ["4 options"], "answer_index": 0, "explanation": "why it is right and the others are wrong"}]}',
+        '"options": ["4 options"], "answer_index": 0, "explanation": "overall explanation", '
+        '"option_explanations": ["why option A is right or wrong", "why B", "why C", "why D"]}]}',
         f"Exam: {deck['name']}\nWrite exactly {count} new multiple-choice questions on: {', '.join(focus)}.\n"
         f"Do not repeat:\n" + "\n".join(recent) + f"\n\nStudy notes:\n{notes[:9000]}\n\nReference:\n{deck.get('material', '')[:5000]}",
         QUESTIONS_SCHEMA,
@@ -481,6 +484,19 @@ def generate_quiz(deck_id: str, count: int = 6, focus: list[str] | None = None, 
     if qs:
         update_deck(deck_id, questions=((get_deck(deck_id) or deck).get("questions") or []) + qs)
     return qs
+
+
+def explain_options(question: dict) -> list[str]:
+    """Generate explanations in option order for older or incomplete questions."""
+    schema = {"type": "object", "required": ["option_explanations"],
+              "properties": {"option_explanations": _STRS}}
+    data = _json("Explain each multiple-choice option separately. Return JSON with option_explanations, an array of four explanations in option order. Explain why each is correct or incorrect.",
+                 json.dumps({"question": question.get("question"), "options": question.get("options"),
+                             "answer_index": question.get("answer_index"), "existing_explanation": question.get("explanation", "")}), schema)
+    explanations = _strs(data.get("option_explanations"))
+    if len(explanations) != len(question.get("options") or []):
+        raise ValueError("The model did not provide an explanation for every option. Try again.")
+    return explanations
 
 
 def record_answer(deck_id: str, question: dict, chosen_index: int) -> bool:
@@ -561,7 +577,7 @@ TUTOR_TOOLS = [
 
 
 def tutor_chat(deck_id: str, user_text: str, current_question: dict | None = None, on_status=None,
-               on_progress=None) -> dict:
+               on_progress=None, on_delta=None) -> dict:
     """One tutor turn. Returns {"reply": str, "quiz": [questions] or None}."""
     deck = get_deck(deck_id)
     if not deck:
@@ -590,9 +606,25 @@ def tutor_chat(deck_id: str, user_text: str, current_question: dict | None = Non
         pc_tools.enforce_vram_budget(model)
         body = {"model": model, "stream": False, "messages": msgs,
                 "options": {"temperature": 0.4, "num_ctx": pc_tools.effective_ctx()}}
-        if round_no < 9:
+        try:
+            capabilities = pc_tools._ollama("/api/show", {"model": model}).get("capabilities")
+        except Exception:
+            capabilities = None
+        if round_no < 9 and (not isinstance(capabilities, list) or "tools" in capabilities):
             body["tools"] = tools
-        msg = _ollama_chat(body)
+        if on_delta is None:
+            msg = _ollama_chat(body)
+        else:
+            import cloud_brain
+            body["stream"] = True
+            content, calls = "", []
+            for chunk in cloud_brain.chat_stream(body, False):
+                part = chunk.get("message") or {}
+                content += part.get("content") or ""
+                calls.extend(part.get("tool_calls") or [])
+                if part.get("content"):
+                    on_delta(content)
+            msg = {"content": content, "tool_calls": calls}
         calls = msg.get("tool_calls") or []
         if not calls:
             reply = (msg.get("content") or "").strip()

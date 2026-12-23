@@ -81,10 +81,12 @@ class QuestionCard(QFrame):
     """A multiple-choice question or flashcard. Answers count toward topic mastery."""
 
     answered = pyqtSignal(bool)
+    explanations_ready = pyqtSignal(object, str)
 
     def __init__(self, deck_id: str, q: dict, compact: bool = False) -> None:
         super().__init__()
         self.deck_id, self.q, self.done = deck_id, q, False
+        self.explanations_ready.connect(self._show_explanations)
         self.setObjectName("checkCard" if compact else "card")
         if compact:
             self.setStyleSheet("QFrame#checkCard { background: #1A1A1A; border-radius: 10px; }")
@@ -114,6 +116,10 @@ class QuestionCard(QFrame):
                 v.addWidget(b)
                 self.opts.append(b)
             v.addWidget(self.feedback)
+            self.explain_retry = QPushButton("Explain every option")
+            self.explain_retry.clicked.connect(self._load_explanations)
+            self.explain_retry.hide()
+            v.addWidget(self.explain_retry)
         if compact:
             src = q.get("source", "")
             if q.get("kind") == "online" and src.startswith("http"):
@@ -136,11 +142,47 @@ class QuestionCard(QFrame):
             text += "\n\n" + self.q["explanation"]
         self.feedback.setText(text)
         self.feedback.show()
+        explanations = self.q.get("option_explanations") or []
+        if len(explanations) == len(self.opts) and all(str(item).strip() for item in explanations):
+            self._show_explanations(explanations, "")
+        else:
+            self._load_explanations()
         self.answered.emit(ok)
+
+    def _load_explanations(self) -> None:
+        self.explain_retry.setEnabled(False)
+        self.explain_retry.setText("Preparing explanations…")
+        self.explain_retry.show()
+
+        def run() -> None:
+            try:
+                explanations = study.explain_options(self.q)
+                self.explanations_ready.emit(explanations, "")
+            except Exception as exc:
+                try:
+                    self.explanations_ready.emit([], str(exc))
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _show_explanations(self, explanations, error: str) -> None:
+        if error:
+            self.explain_retry.setText("Couldn't prepare explanations — try again")
+            self.explain_retry.setToolTip(error)
+            self.explain_retry.setEnabled(True)
+            self.explain_retry.show()
+            return
+        self.q["option_explanations"] = explanations
+        details = "\n\n".join(f"{LETTERS[i]}. {self.q['options'][i]}\n{explanation}"
+                              for i, explanation in enumerate(explanations))
+        self.feedback.setText(self.feedback.text() + "\n\n" + details)
+        self.explain_retry.hide()
 
 
 class StudyPage(QWidget):
     status = pyqtSignal(str, str)         # job key, message
+    chat_delta = pyqtSignal(str, str)     # deck id, accumulated response
     done = pyqtSignal(str, str, object)   # job kind, deck id, payload
     progress = pyqtSignal(str)            # deck id whose notes grew
 
@@ -157,6 +199,7 @@ class StudyPage(QWidget):
         self.ask_about: dict | None = None
         self.live_row: MessageRow | None = None
         self.status.connect(self._on_status)
+        self.chat_delta.connect(self._on_chat_delta)
         self.done.connect(self._on_done)
         self.progress.connect(self._on_progress)
 
@@ -421,6 +464,12 @@ class StudyPage(QWidget):
         if key == f"{self.deck_id}:notes" and self.current_tab == "notes" and not (self.deck() or {}).get("sections"):
             self.render_notes(self.deck())
 
+    def _on_chat_delta(self, deck_id: str, text: str) -> None:
+        if deck_id == self.deck_id and self.current_tab == "chat" and self.live_row is not None:
+            self.live_row.set_text(text)
+            if self.chat.near_bottom():
+                self.chat.scroll_to_bottom()
+
     def _update_status(self) -> None:
         msgs = [m for k, m in self.jobs.items()
                 if (self.deck_id and k.startswith(f"{self.deck_id}:") and not k.endswith(":chat")) or k.startswith("new:")]
@@ -576,7 +625,8 @@ class StudyPage(QWidget):
             self.chat.clear()
         self.chat.add(self._row({"role": "user", "content": text, "ts": time.time()}))
         self._start("chat", deck_id, "Thinking", lambda status: study.tutor_chat(
-            deck_id, text, about, on_status=status, on_progress=lambda: self.progress.emit(deck_id)))
+            deck_id, text, about, on_status=status, on_progress=lambda: self.progress.emit(deck_id),
+            on_delta=lambda value: self.chat_delta.emit(deck_id, value)))
         self.live_row = self.chat.add(MessageRow("assistant", TUTOR_NAME, TUTOR_COLOR, TUTOR_LOOK, "", time.time()))
 
     # ------------------------------------------------------------------ notes tab
