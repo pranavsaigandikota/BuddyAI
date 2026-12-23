@@ -21,6 +21,7 @@ from typing import Any
 
 import httpx
 
+import net_policy
 from config import DATA_DIR
 
 MCP_FILE = DATA_DIR / "mcp_servers.json"
@@ -73,6 +74,10 @@ class _StdioConn:
         self._id = 0
 
     def _ensure(self) -> subprocess.Popen:
+        blocked = net_policy.refuse_program(f"the MCP server '{self.cfg.get('name') or self.cfg['command']}'")
+        if blocked:
+            self.close()                       # one started before offline mode was turned on
+            raise RuntimeError(blocked)
         if self.proc is not None and self.proc.poll() is None:
             return self.proc
         # Windows can't launch npx/uvx shims by bare name without a shell, so resolve the full path.

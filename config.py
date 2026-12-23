@@ -14,10 +14,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 ASSETS_DIR = ROOT / "assets"
-DATA_DIR = ROOT / "data"
-LOG_DIR = ROOT / "logs"
+# JARVIS_DATA_DIR keeps tests, benchmarks and extra profiles away from the user's own chats and settings.
+DATA_DIR = Path(os.environ.get("JARVIS_DATA_DIR") or ROOT / "data").expanduser().resolve()
+LOG_DIR = DATA_DIR / "logs" if os.environ.get("JARVIS_DATA_DIR") else ROOT / "logs"
 for _d in (DATA_DIR, LOG_DIR):
-    _d.mkdir(exist_ok=True)
+    _d.mkdir(parents=True, exist_ok=True)
 
 
 def _env(name: str, default):

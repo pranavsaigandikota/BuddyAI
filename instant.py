@@ -16,6 +16,8 @@ import threading
 import webbrowser
 from pathlib import Path
 
+import net_policy
+
 WIN = sys.platform == "win32"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -117,6 +119,8 @@ def _open(target: str) -> str:
     if not t or len(t.split()) > 4 or re.search(r"[\\/:]|\b(?:and|then|with|file|folder|document)\b", t):
         return ""
     if t in SITES:
+        if net_policy.offline():
+            return net_policy.refuse("opening a web page", SITES[t])
         webbrowser.open(SITES[t])
         return f"Opening {target.strip()}."
     builtin = BUILTIN_APPS.get(t)

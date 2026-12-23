@@ -13,7 +13,8 @@ Thank you for helping build BuddyAI!
    - macOS/Linux: `pip install -r requirements-mac.txt`
 3. Run the verification tests:
    ```bash
-   python -m pytest tests/
+   python scripts/run_tests_parallel.py
+   python scripts/verify_offline.py
    python eval_suite.py
    ```
 

@@ -33,3 +33,68 @@ function Invoke-WebRequest { return "ok" }
     assert result.returncode != 0
     assert "Python environment creation failed (exit code 23)" in result.stdout + result.stderr
     assert "Setup checks completed" not in result.stdout
+
+
+def _app(tmp_path):
+    app = tmp_path / "BuddyAI"
+    (app / "scripts").mkdir(parents=True)
+    (app / "data").mkdir()
+    shutil.copy(ROOT / "scripts/uninstall_buddy.ps1", app / "scripts/uninstall_buddy.ps1")
+    return app
+
+
+def _uninstall(app, *flags, **env):
+    r = subprocess.run([str(POWERSHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                        str(app / "scripts/uninstall_buddy.ps1"), "-Silent", "-KeepAppDir", *flags],
+                       capture_output=True, text=True, env={**os.environ, **env})
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_uninstall_never_deletes_shared_ollama_models(tmp_path):
+    app, shared, local = _app(tmp_path), tmp_path / "shared-models", tmp_path / "local"
+    (shared / "blobs").mkdir(parents=True)
+    (local / "BuddyAI" / "models").mkdir(parents=True)
+    _uninstall(app, "-RemoveModels", OLLAMA_MODELS=str(shared), LOCALAPPDATA=str(local))
+    assert (shared / "blobs").exists()
+    assert not (local / "BuddyAI" / "models").exists()
+
+
+def test_uninstall_keeps_shortcuts_of_another_install(tmp_path):
+    app, roaming = _app(tmp_path), tmp_path / "roaming"
+    menu = roaming / "Microsoft/Windows/Start Menu/Programs"
+    menu.mkdir(parents=True)
+    make = ("$w=New-Object -ComObject WScript.Shell;foreach($p in @(@('Buddy.lnk',$env:MINE),@('Buddy AI.lnk',$env:OTHER))){"
+            "$s=$w.CreateShortcut((Join-Path $env:MENU $p[0]));$s.TargetPath=(Join-Path $p[1] 'BuddyAI.exe');$s.Save()}")
+    subprocess.run([str(POWERSHELL), "-NoProfile", "-Command", make], check=True,
+                   env={**os.environ, "MENU": str(menu), "MINE": str(app), "OTHER": str(tmp_path / "BuddyAI-other")})
+    assert len(list(menu.glob("*.lnk"))) == 2
+    _uninstall(app, APPDATA=str(roaming))
+    assert [p.name for p in menu.glob("*.lnk")] == ["Buddy AI.lnk"]
+
+
+def test_uninstall_restores_ollama_settings_it_changed(tmp_path):
+    import json
+    import winreg
+
+    app = _app(tmp_path)
+    names = {"OLLAMA_BUDDYTEST_RESTORE": "ours", "OLLAMA_BUDDYTEST_CHANGED": "edited-by-user", "OLLAMA_BUDDYTEST_NEW": "ours"}
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_ALL_ACCESS) as key:
+        def read(name):
+            try:
+                return winreg.QueryValueEx(key, name)[0]
+            except FileNotFoundError:
+                return None
+        try:
+            for name, value in names.items():
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+            (app / "data/install-state.json").write_text(json.dumps({
+                "previous": {"OLLAMA_BUDDYTEST_RESTORE": "before", "OLLAMA_BUDDYTEST_CHANGED": "before", "OLLAMA_BUDDYTEST_NEW": None},
+                "applied": {**{n: "ours" for n in names}, "PATH": "ours"}}), encoding="utf-8-sig")
+            _uninstall(app)
+            assert read("OLLAMA_BUDDYTEST_RESTORE") == "before"
+            assert read("OLLAMA_BUDDYTEST_CHANGED") == "edited-by-user"
+            assert read("OLLAMA_BUDDYTEST_NEW") is None
+        finally:
+            for name in names:
+                if read(name) is not None:
+                    winreg.DeleteValue(key, name)

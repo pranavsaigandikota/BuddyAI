@@ -42,6 +42,7 @@ import cloud_brain
 import instant
 import mcp_catalog
 import mcp_client
+import net_policy
 import pc_tools
 import resource_monitor
 from mascot import WORKING, GroupMascot, Mascot, bubble_color, mascot_pixmap
@@ -1380,7 +1381,7 @@ class WorkspaceWindow(QWidget):
         if hw_setup.DEFAULT_UNIVERSAL_MODEL not in seen:
             choices.append((
                 hw_setup.DEFAULT_UNIVERSAL_MODEL,
-                f"{hw_setup.DEFAULT_UNIVERSAL_MODEL}  (Universal default — runs on every PC)",
+                f"{hw_setup.DEFAULT_UNIVERSAL_MODEL}  (Chat only — runs on every PC)",
             ))
             seen.add(hw_setup.DEFAULT_UNIVERSAL_MODEL)
         for name, desc in hw_setup.MODEL_CATALOG:
@@ -2860,6 +2861,20 @@ class WorkspaceWindow(QWidget):
 
     def _stream(self, key: str, bot: dict, system: str, history: list[dict], images: list[str],
                 sender_label: str | None = None, deep: bool = False, routine_state: dict | None = None) -> str:
+        """Answer one request with the strategy in the active agent profile."""
+        import agent_profile
+
+        profile = agent_profile.active()
+
+        def turn(turn_bot: dict, turn_history: list[dict], label: str | None = None) -> str:
+            return self._stream_once(key, turn_bot, system, turn_history, images if turn_history is history else [],
+                                     label or sender_label, deep, routine_state, profile)
+
+        return agent_profile.run_strategy(profile["strategy"] if bot.get("pc_access", True) and not deep else "single",
+                                          bot, history, turn, stopped=lambda: key in self.cancel)
+
+    def _stream_once(self, key: str, bot: dict, system: str, history: list[dict], images: list[str],
+                     sender_label: str | None, deep: bool, routine_state: dict | None, profile: dict) -> str:
         """One agent turn: the model may call PC and web tools (many times in deep research) before it answers."""
         sender = sender_label or bot["name"]
         if resource_monitor.monitor.paused:
@@ -2889,7 +2904,8 @@ class WorkspaceWindow(QWidget):
                 and "tools" not in capabilities):
             try:
                 available = pc_tools._ollama("/api/tags").get("models", [])
-                candidates = sorted((m for m in available if m.get("name") and "embed" not in m["name"].lower()),
+                candidates = sorted((m for m in available if m.get("name") and "embed" not in m["name"].lower()
+                                     and not net_policy.is_remote_model(m)),
                                     key=lambda m: int(m.get("size") or float("inf")))
                 for candidate in candidates:
                     name = candidate["name"]
@@ -2940,7 +2956,10 @@ class WorkspaceWindow(QWidget):
             if images and i == len(history) - 1 and m["role"] == "user":
                 entry["images"] = images
             msgs.append(entry)
-        budget = 40 if deep else 10
+        budget = 40 if deep else profile["max_rounds"]
+        allowed = bot.get("tools")         # a bot can be limited to some tools; None means all
+        tools = [t for t in pc_tools.tools_for(last_user, "lean" if eff_ctx < 4096 else profile["tools"])
+                 if allowed is None or t["function"]["name"] in allowed]
 
         def shown(answer: str) -> str:
             if not steps:
@@ -2950,6 +2969,7 @@ class WorkspaceWindow(QWidget):
             return f"{head}\n\n{answer}" if answer else head
 
         full, nudges = "", 0
+        tool_nudge = use_tools and bool(tools) and pc_tools.names_existing_path(last_user)
         recovering = False
         attempted_actions = set()
         approve_all = False
@@ -2959,8 +2979,13 @@ class WorkspaceWindow(QWidget):
                     pc_tools.enforce_vram_budget(model)
                 body = {"model": model, "messages": msgs, "stream": True,
                         "options": {"num_ctx": eff_ctx}}
+                if profile["temperature"] is not None:
+                    body["options"]["temperature"] = profile["temperature"]
                 if detail:
                     body["options"]["num_predict"] = 4096 if use_cloud else -1
+                else:
+                    # Small models sometimes never stop. Thinking counts too, so models that think get more room.
+                    body["options"]["num_predict"] = 4096 if use_cloud or "thinking" in (capabilities or []) else 2048
                 if deep or should_offload:
                     body["keep_alive"] = "10m"
                 if recovering and not use_cloud and model.lower().startswith("gpt-oss"):
@@ -2968,12 +2993,12 @@ class WorkspaceWindow(QWidget):
                     if not detail:
                         body["options"]["num_predict"] = 1024
                 if use_tools and round_no < budget and not recovering:
-                    body["tools"] = pc_tools.all_tools()
-                    if self.jarvis is not None:
+                    body["tools"] = tools
+                    if self.jarvis is not None and allowed is None:
                         body["tools"] = list(body["tools"]) + [pc_tools._fn(
                             "computer_task", "Start a visible desktop task using Buddy's shared computer operator. The task runs in the background.",
                             {"goal": {"type": "string"}}, ["goal"])]
-                text, thinking, calls, last = "", "", [], 0.0
+                text, thinking, calls, last, done_reason = "", "", [], 0.0, ""
                 for chunk in cloud_brain.chat_stream(body, use_cloud):
                     if key in self.cancel:
                         break
@@ -2983,6 +3008,7 @@ class WorkspaceWindow(QWidget):
                         self.stream_chunk.emit(key, shown(""))
                         continue
                     msg = chunk.get("message") or {}
+                    done_reason = chunk.get("done_reason") or done_reason
                     calls += msg.get("tool_calls") or []
                     text += msg.get("content") or ""
                     thinking += msg.get("thinking") or ""
@@ -2991,8 +3017,18 @@ class WorkspaceWindow(QWidget):
                         self.stream_chunk.emit(key, shown(text))
                         last = now
                 full = text
+                if text.strip() and not calls and done_reason == "length":
+                    full = text + "\n\n*Stopped at the length limit. Say \u201ccontinue\u201d for more.*"
+                    break
                 if key in self.cancel or recovering:
                     break
+                if tool_nudge and not calls and round_no == 0:
+                    # Small models often claim they can't open files while holding the tools to do it.
+                    tool_nudge = False
+                    msgs.append({"role": "assistant", "content": text})
+                    msgs.append({"role": "user", "content": pc_tools.TOOL_NUDGE})
+                    self.stream_chunk.emit(key, shown(""))
+                    continue
                 if (not calls and not text.strip()) or round_no >= budget:
                     recovering = True
                     msgs.append({"role": "user", "content": (
@@ -3026,20 +3062,26 @@ class WorkspaceWindow(QWidget):
                             args = json.loads(args)
                         except ValueError:
                             args = {}
+                    if not isinstance(args, dict):
+                        args = {}
                     steps.append(pc_tools.describe(name, args))
                     self.stream_chunk.emit(key, shown(""))
                     operation = (name, json.dumps(args, sort_keys=True))
-                    if pc_tools.needs_approval(name, args) and operation in attempted_actions:
+                    needs_ok = pc_tools.needs_approval(name, args, last_user)
+                    if allowed is not None and name not in allowed:
+                        result = f"{name} is not available to this agent."
+                    elif needs_ok and operation in attempted_actions:
                         result = "Repeated action withheld. Verify the earlier result before trying again."
                     else:
-                        if pc_tools.needs_approval(name, args):
-                            attempted_actions.add(operation)
+                        if needs_ok:
+                            # A different action changes the situation, so an earlier one may be worth repeating.
+                            attempted_actions = {operation}
                         def approve_action(action):
                             nonlocal approve_all
                             if key in self.cancel:
                                 return False
                             from safety_gate import requests_installation
-                            if approve_all and not requests_installation(name, args):
+                            if approve_all and not requests_installation(name, args) and not pc_tools.deletes_folder(name, args):
                                 return True
                             decision = self._approved(bot.get("name", "Buddy"), action, key)
                             approve_all = decision == "all"
@@ -3092,7 +3134,7 @@ class WorkspaceWindow(QWidget):
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setWindowTitle("Buddy needs your approval")
         box.setText(f"{req['bot']} is ready to continue.")
-        box.setInformativeText("Approve all applies only to this task, including commands and connected tools. Open Details to review the requested action.")
+        box.setInformativeText("Approve all applies only to this task, including commands and connected tools. Deleting a whole folder always asks. Open Details to review the requested action.")
         box.setDetailedText(req["text"])
         once = box.addButton("Approve once", QMessageBox.ButtonRole.AcceptRole)
         all_actions = box.addButton("Approve all for this task", QMessageBox.ButtonRole.YesRole)
@@ -3542,6 +3584,19 @@ class WorkspaceWindow(QWidget):
         info = modes.mode_manager.summary()
         card_row(mcv, f"Active mode: {info['label']}", m_btn, glyph="shield",
                  sub=f"Workspace: {info['workspace']}")
+        net = net_policy.current()
+        offline_sw = Switch(net.offline)
+        offline_sw.setEnabled(not net.managed)
+
+        def _set_offline(on: bool) -> None:
+            changed, msg = net_policy.set_user_offline(on)
+            (QMessageBox.information if changed else QMessageBox.warning)(self, "Offline mode", msg)
+            QTimer.singleShot(0, self._fill_settings)
+
+        offline_sw.toggled.connect(_set_offline)
+        card_row(mcv, "Offline mode", offline_sw, glyph="shield",
+                 sub=net.reason if net.offline else
+                 "Refuses connections beyond this PC. Also blocks PowerShell, MCP servers and browser agents.")
         self.settings_body.addWidget(mcard)
 
         self.settings_body.addWidget(group_label("Privacy, legal & data portability (no account needed)"))

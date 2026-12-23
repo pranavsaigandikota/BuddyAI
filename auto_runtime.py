@@ -26,7 +26,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,7 @@ class RuntimeProfile:
     recommended_chat: str
     recommended_reasoning: str
     recommended_coding: str
+    prompt_cache_mb: int = 512
     universal_default: str = hw_setup.DEFAULT_UNIVERSAL_MODEL
 
     def ollama_env(self) -> dict[str, str]:
@@ -63,12 +64,18 @@ class RuntimeProfile:
             "OLLAMA_CONTEXT_LENGTH": str(self.num_ctx),
             "OLLAMA_MAX_LOADED_MODELS": str(self.max_loaded_models),
             "OLLAMA_NUM_PARALLEL": str(self.num_parallel),
+            # Ollama passes this on to llama-server, which otherwise keeps up to 8 GB of old prompts in memory.
+            "LLAMA_ARG_CACHE_RAM": os.environ.get("LLAMA_ARG_CACHE_RAM") or str(self.prompt_cache_mb),
         }
 
 
 def build_runtime_profile(specs: hw_setup.HardwareSpecs | None = None) -> RuntimeProfile:
     """Compute an optimal, memory-safe Ollama runtime profile for the detected hardware."""
     specs = specs or hw_setup.detect_specs()
+    return replace(_profile_for(specs), prompt_cache_mb=int(min(8192, max(256, specs.ram_gb * 64))))
+
+
+def _profile_for(specs: hw_setup.HardwareSpecs) -> RuntimeProfile:
     rec = hw_setup.recommend_model(specs)
     vram = specs.vram_gb
     ram = specs.ram_gb

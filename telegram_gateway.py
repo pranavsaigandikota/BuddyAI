@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import httpx
 
+import net_policy
 from safety_gate import gate
 
 log = logging.getLogger("jarvis.telegram")
@@ -85,10 +86,13 @@ class TelegramGateway:
         if not self.enabled:
             log.info("Telegram gateway disabled (missing token or TELEGRAM_ALLOWED_USER_IDS)")
             return
+        if net_policy.refuse("Telegram"):
+            log.info("Telegram gateway not started: Buddy is offline")
+            return
         self._running = True
         url = f"https://api.telegram.org/bot{self.bot_token}/getUpdates"
         async with httpx.AsyncClient(timeout=35.0) as client:
-            while self._running:
+            while self._running and not net_policy.offline():
                 try:
                     r = await client.get(url, params={"offset": self._offset, "timeout": 25})
                     data = r.json()

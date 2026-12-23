@@ -25,7 +25,10 @@ jobs:
           pip install -r requirements-core.txt pytest pywin32 comtypes
 
       - name: Run unit tests
-        run: pytest -q
+        run: python scripts/run_tests_parallel.py 4
+
+      - name: Prove offline mode blocks every channel
+        run: python scripts/verify_offline.py
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress

@@ -1,4 +1,7 @@
-"""Reproducible evaluation suite for BuddyAI: WER, wake-word false accepts, screen QA, and agent task success.
+"""Function checks for BuddyAI: the WER formula, wake-phrase matching, keyword matching, and tool safety.
+
+No model runs here, so these numbers say nothing about how well Buddy hears, sees or finishes tasks. Measured task
+success comes from ``benchmarks/run.py``.
 
 Publishes per-query telemetry (model, tools, outcome, latency, energy) alongside aggregate
 metrics to ``data/eval_report.json`` and ``docs/EVAL_REPORT.md``.
@@ -242,26 +245,28 @@ def run_all(*, write_outputs: bool = True) -> dict[str, Any]:
         (DATA_DIR / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
         md = [
-            "# BuddyAI Evaluation Report",
+            "# BuddyAI function checks",
+            "",
+            "These run fixed inputs through local functions. No model is involved, so they do not measure speech recognition, "
+            "screen understanding or task success. For measured results, see [benchmarks](../benchmarks/README.md).",
             "",
             f"Generated: `{report['generated_at']}`",
             "",
-            "| Metric | Result |",
+            "| Check | Result |",
             "| --- | --- |",
-            f"| Word Error Rate (WER) | {wer['avg_wer']:.4f} ({wer['cases']} cases) |",
-            f"| Wake-word false-accept rate | {wake['false_accept_rate']:.4f} ({wake['false_accepts']}/{wake['negative_samples']}) |",
-            f"| Wake-word true-accept rate | {wake['true_accept_rate']:.4f} |",
-            f"| Screen-question accuracy | {screen['accuracy']:.4f} ({screen['passed']}/{screen['total']}) |",
-            f"| Agent task success rate | {agent['task_success_rate']:.4f} ({agent['passed']}/{agent['total']}) |",
+            f"| WER formula on supplied text pairs | {wer['avg_wer']:.4f} ({wer['cases']} cases) |",
+            f"| Wake-phrase text matcher, false accepts | {wake['false_accept_rate']:.4f} ({wake['false_accepts']}/{wake['negative_samples']}) |",
+            f"| Wake-phrase text matcher, true accepts | {wake['true_accept_rate']:.4f} |",
+            f"| Tool, undo and injection checks | {agent['task_success_rate']:.4f} ({agent['passed']}/{agent['total']}) |",
             "",
-            "## Per-Query Agent Telemetry",
+            "## Tool checks",
             "",
-            "| Task | Model | Tools | Outcome | Latency (ms) | Energy (Wh) |",
-            "| --- | --- | --- | --- | ---: | ---: |",
+            "| Check | Tools | Outcome | Time (ms) |",
+            "| --- | --- | --- | ---: |",
         ]
         for q in agent["per_query"]:
             md.append(
-                f"| {q['task']} | {q['model']} | {', '.join(q['tools'])} | {q['outcome']} | {q['latency_ms']:.2f} | {q['energy_wh']:.6f} |"
+                f"| {q['task']} | {', '.join(q['tools'])} | {q['outcome']} | {q['latency_ms']:.2f} |"
             )
         docs_dir = ROOT / "docs"
         docs_dir.mkdir(parents=True, exist_ok=True)

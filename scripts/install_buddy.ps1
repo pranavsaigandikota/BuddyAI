@@ -72,11 +72,15 @@ if ($ollamaVerText -match '(\d+)\.(\d+)(?:\.(\d+))?') {
 # 2. Configure Ollama flags for lower VRAM and hardware-appropriate context
 Step "Configuring Ollama..."
 $ctxLen = "4096"
+$keepAlive = "5m"   # without a large GPU, a model that never unloads holds RAM other programs need
 try {
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         $vramRaw = (& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
         $vramMiB = 0
         if ([double]::TryParse(($vramRaw -as [string]).Trim(), [ref]$vramMiB)) {
+            if ($vramMiB -ge 12288) { $keepAlive = "-1" }
+            elseif ($vramMiB -ge 6144) { $keepAlive = "30m" }
+            elseif ($vramMiB -ge 2048) { $keepAlive = "15m" }
             if ($vramMiB -ge 15360) { $ctxLen = "12288" }
             elseif ($vramMiB -ge 6144) { $ctxLen = "8192" }
             elseif ($vramMiB -ge 2048) { $ctxLen = "4096" }
@@ -86,11 +90,19 @@ try {
         $ctxLen = "2048"
     }
 } catch {}
+$ramGB = 0
+try { $ramGB = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB } catch {}
+# Buddy's instructions and tools need about 1,430 tokens, so 2048 is only for PCs with very little memory.
+if ($ctxLen -eq "2048" -and $ramGB -ge 7) { $ctxLen = "4096" }
 $flags = @{
     OLLAMA_FLASH_ATTENTION = "1"
     OLLAMA_KV_CACHE_TYPE   = "q8_0"
-    OLLAMA_KEEP_ALIVE      = "-1"
+    OLLAMA_KEEP_ALIVE      = $keepAlive
     OLLAMA_CONTEXT_LENGTH  = $ctxLen
+}
+# Ollama's engine otherwise keeps up to 8 GB of old prompts in memory. Use 1/16 of this PC's memory unless it was already set.
+if (-not $env:LLAMA_ARG_CACHE_RAM -and $ramGB -gt 0) {
+    $flags["LLAMA_ARG_CACHE_RAM"] = [string][int][Math]::Min(8192, [Math]::Max(256, $ramGB * 64))
 }
 $defaultOllamaModels = Join-Path $env:USERPROFILE ".ollama\models"
 $hasExistingOllamaModels = (Test-Path $defaultOllamaModels) -and ((Get-ChildItem $defaultOllamaModels -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0)
@@ -98,6 +110,24 @@ if (-not $env:OLLAMA_MODELS -and -not $hasExistingOllamaModels) {
     $managedModels = Join-Path $env:LOCALAPPDATA "BuddyAI\models"
     New-Item -ItemType Directory -Path $managedModels -Force | Out-Null
     $flags["OLLAMA_MODELS"] = $managedModels
+}
+# Remember what these settings were, so uninstalling can put them back. A repeated setup keeps the first record.
+$stateFile = Join-Path $Root "data\install-state.json"
+if (-not $NoPersistentSettings) {
+    $previous = @{}; $applied = @{}
+    if (Test-Path -LiteralPath $stateFile) {
+        try {
+            $old = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+            foreach ($p in $old.previous.PSObject.Properties) { $previous[$p.Name] = $p.Value }
+            foreach ($p in $old.applied.PSObject.Properties) { $applied[$p.Name] = $p.Value }
+        } catch { $previous = @{}; $applied = @{} }
+    }
+    foreach ($k in $flags.Keys) {
+        if (-not $previous.ContainsKey($k)) { $previous[$k] = [Environment]::GetEnvironmentVariable($k, "User") }
+        $applied[$k] = $flags[$k]
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $stateFile) -Force | Out-Null
+    @{ previous = $previous; applied = $applied } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding UTF8
 }
 foreach ($k in $flags.Keys) {
     if (-not $NoPersistentSettings) { [Environment]::SetEnvironmentVariable($k, $flags[$k], "User") }

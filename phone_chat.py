@@ -703,6 +703,11 @@ def start_phone_chat(jarvis) -> str | None:
     _jarvis_ref = jarvis
     _token = _load_or_create_token()
     bind, warning = resolve_bind_host()
+    import net_policy
+
+    if not net_policy.host_allowed(bind):
+        log.info(net_policy.refuse("phone chat"))
+        return None
     if warning:
         log.warning(warning)
         try:

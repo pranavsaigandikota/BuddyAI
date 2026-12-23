@@ -1145,6 +1145,9 @@ def ensure_ollama() -> None:
 
 def main() -> int:
     setup_logging()
+    import net_policy
+
+    net_policy.install()      # before anything can open a connection
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     want_workspace = "--workspace" in sys.argv

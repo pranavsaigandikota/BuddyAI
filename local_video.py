@@ -859,6 +859,9 @@ def latest():
 
 
 def main():
+    import net_policy
+
+    net_policy.install()      # this file also runs as its own worker process
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     new = commands.add_parser("start")

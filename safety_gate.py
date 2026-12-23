@@ -266,6 +266,14 @@ class ReceiptStore:
                 return None
             return data
 
+    def changed_since(self, rec: dict) -> bool:
+        """True when another action completed after ``rec`` did."""
+        with self._lock, self._conn() as con:
+            return con.execute(
+                "SELECT 1 FROM action_receipts WHERE status = 'completed' AND idempotency_key != ? AND completed_at >= ? LIMIT 1",
+                (rec["idempotency_key"], rec["completed_at"] or rec["created_at"]),
+            ).fetchone() is not None
+
     def save_receipt(self, key: str, tool: str, args_hash: str, status: str, result_summary: str) -> None:
         now = time.time()
         with self._lock, self._conn() as con:
@@ -276,6 +284,7 @@ class ReceiptStore:
                 ON CONFLICT(idempotency_key) DO UPDATE SET
                     status = excluded.status,
                     result_summary = excluded.result_summary,
+                    created_at = excluded.created_at,
                     completed_at = excluded.completed_at
                 """,
                 (key, tool, args_hash, status, result_summary[:2000], now, now if status == "completed" else None),
@@ -454,7 +463,7 @@ class UndoManager:
 def verify_tool_result(tool_name: str, args: dict[str, Any], result: str) -> tuple[bool, str]:
     """In-code verification of tool post-conditions."""
     low = (result or "").lower()
-    if not low.strip() or low.startswith(("tool error:", "not executed:", "action withheld", "unknown tool", "bad arguments", "verification failed", "could not", "file not found", "not found:", "command failed")) or low.startswith(f"{tool_name.lower()} failed:"):
+    if not low.strip() or low.startswith(("tool error:", "not executed:", "action withheld", "blocked:", "unknown tool", "bad arguments", "verification failed", "could not", "file not found", "not found:", "command failed")) or low.startswith(f"{tool_name.lower()} failed:"):
         return False, "tool reported non-execution or error"
 
     try:
@@ -472,6 +481,8 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: str) -> tup
                 return False, f"post-check failed: {p} still exists after delete_path"
         elif tool_name == "move_path" and args.get("destination"):
             d = Path(args["destination"])
+            if "action withheld" in low:
+                return False, "some files were not moved"
             if not d.exists():
                 return False, f"post-check failed: destination {d} missing after move_path"
     except Exception as e:
@@ -562,6 +573,10 @@ class SafetyGate:
             return None
         key = idempotency_key or f"auto:{tool_name}:{canonical_args_hash(tool_name, args)}"
         rec = self.store.get_receipt(key, max_age_s=None if idempotency_key else window_s)
+        if rec and not idempotency_key and self.store.changed_since(rec):
+            # Something else ran in between, so repeating this is new work: running the tests again after an edit
+            # must run them, not replay the old output.
+            return None
         if rec and rec.get("status") == "completed":
             return f"[Cached receipt: already completed] {rec['result_summary']}"
         return None

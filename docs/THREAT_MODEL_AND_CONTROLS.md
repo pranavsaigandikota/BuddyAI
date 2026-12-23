@@ -14,7 +14,7 @@
 | **HIPAA §164.312(c)(1)** Integrity | Original PDF SHA-256 hashing + copy-only processing + tamper detection | `regulated_pipeline.ingest_document` + `verify_audit_chain` |
 | **NIST SP 800-171 3.1.1 / 3.1.2** Access & Least Privilege | Deny-by-default tool classes (`READ`/`REVERSIBLE`/`IRREVERSIBLE`), named sign-off | `safety_gate.py`, `orchestrator/ledger_core.py` |
 | **NIST SP 800-171 3.3.1 / 3.3.8** Audit & Protection of Audit Info | Hash-chained log + standalone offline verifier | `regulated_pipeline.HashChainedAuditLog` |
-| **NIST SP 800-171 3.13.x** Boundary & Network Control | Regulated mode disables cloud APIs; Dev API binds `127.0.0.1` + Bearer token | `modes.py`, `dev_api.py` |
+| **NIST SP 800-171 3.13.x** Boundary & Network Control | Offline mode refuses connections beyond this PC and trusted hosts, and can be set by an administrator. It covers Buddy's own process and the programs it starts, not Ollama or other software ([limits](OFFLINE_AND_ADMIN.md#what-this-does-not-cover)). Dev API binds `127.0.0.1` + Bearer token | `net_policy.py`, `scripts/verify_offline.py`, `tests/test_net_policy.py` |
 
 > *Note: Technical controls support an organization's compliance program; BuddyAI itself does not certify compliance.*
 

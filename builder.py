@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import time
 from pathlib import Path
 
+import net_policy
 import win32clipboard
 import win32con
 import win32gui
@@ -52,7 +54,8 @@ def ask_builder(goal: str, problem: str, tried: str = "", deliver: bool = True) 
     path.write_text(question + "\n", encoding="utf-8")
     stamp.write_text(json.dumps({"key": key, "at": now, "path": str(path)}), encoding="utf-8")
     log.info("builder question saved: %s", goal[:120])
-    if deliver:
+    # Pasting the task into Cursor sends it to a cloud model, so it happens only when someone asked for that.
+    if deliver and os.environ.get("JARVIS_BUILDER_HANDOFF") == "1" and not net_policy.refuse("the builder hand-off"):
         try:
             _deliver(path, question)
         except Exception as error:

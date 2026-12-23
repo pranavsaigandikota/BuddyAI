@@ -14,6 +14,7 @@ from typing import AsyncIterator, Iterator
 
 import httpx
 
+import net_policy
 from config import DATA_DIR, LLM
 
 log = logging.getLogger("jarvis.cloud")
@@ -76,13 +77,10 @@ def save(**changes) -> dict:
 
 
 def active() -> bool:
-    try:
-        from modes import mode_manager
+    from modes import mode_manager
 
-        if not mode_manager.policy().network_cloud_allowed:
-            return False
-    except Exception:
-        pass
+    if net_policy.offline() or not mode_manager.policy().network_cloud_allowed:
+        return False
     cfg = settings()
     return cfg["enabled"] and bool(cfg["api_key"] and cfg["base_url"] and cfg["model"])
 
@@ -234,6 +232,7 @@ async def astream(messages: list[dict], tools: list[dict] | None = None,
 
 
 def _local_stream(body: dict) -> Iterator[dict]:
+    net_policy.check_model(body.get("model"))
     req = urllib.request.Request(f"{LLM.host.rstrip('/')}/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as resp:

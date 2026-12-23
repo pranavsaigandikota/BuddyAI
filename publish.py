@@ -32,6 +32,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+import net_policy
+
 ROOT = Path(__file__).resolve().parent
 JOBS = ROOT / "data" / "video_jobs"
 LEDGER = ROOT / "data" / "publish_ledger.sqlite3"
@@ -95,6 +97,12 @@ def sha256(path: Path) -> str:
 
 
 # ------------------------------------------------------------------ Noise Studio
+def _require_network() -> None:
+    blocked = net_policy.refuse("publishing")
+    if blocked:
+        raise RuntimeError(blocked)
+
+
 def api(path: str, body: dict | None = None, timeout: float = 30) -> dict:
     req = Request(NOISE_URL + path, data=json.dumps(body).encode() if body is not None else None,
                   headers={"Content-Type": "application/json"})
@@ -253,6 +261,7 @@ def publish(job_id: str, title: str, description: str = "", privacy: str = "priv
     _set(job_id, title=title, privacy=privacy, state="uploading", error="",
          channel_id=ch["verified"]["id"], channel_handle=ch["verified"]["handle"])
     try:
+        _require_network()      # Noise Studio is local, but it uploads to YouTube
         api("/api/youtube/upload", body, timeout=60)
     except RuntimeError as err:
         _set(job_id, state="imported", error=str(err))
@@ -271,6 +280,7 @@ def publish(job_id: str, title: str, description: str = "", privacy: str = "priv
 
 
 def main() -> None:
+    net_policy.install()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check")

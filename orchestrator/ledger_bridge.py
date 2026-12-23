@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from config import DATA_DIR, LLM
+import net_policy
 from orchestrator.ledger_core import IRREVERSIBLE, READ, REVERSIBLE, Ledger, Tool
 
 log = logging.getLogger("jarvis.ledger")
@@ -74,6 +75,7 @@ class OllamaLedgerModels:
     def load(self, name: str, timeout: int = 120) -> None:
         if not name:
             raise ValueError("Model name cannot be empty")
+        net_policy.check_model(name)
         if self.active_model and self.active_model != name:
             self.stop()
         body = {

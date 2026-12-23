@@ -64,10 +64,10 @@ class ModelRecommendation:
 
 # Tiers ordered from smallest universal default up to top tier (16 GB+ VRAM).
 MODEL_CATALOG: list[tuple[str, str]] = [
-    ("qwen2.5:0.5b", "Universal default · runs on any PC (~0.4 GB, fastest baseline)"),
-    ("qwen2.5:1.5b", "Ultra-fast · 2–3 GB VRAM or 8 GB+ RAM (~1.0 GB, great speed)"),
-    ("qwen2.5:3b", "Fast & smart · 4–6 GB VRAM (~1.9 GB, realtime chat + PC tools in VRAM)"),
-    ("qwen3:4b", "Thinking · 4–6 GB VRAM (~2.6 GB, deeper reasoning on demand)"),
+    ("qwen2.5:0.5b", "Chat only · runs on any PC (~0.4 GB, failed most of our file tasks)"),
+    ("qwen2.5:1.5b", "Mostly chat · 2–3 GB VRAM or 8 GB+ RAM (~1.0 GB, check its work on files)"),
+    ("qwen2.5:3b", "Fast & smart · 4–6 GB VRAM (~1.9 GB, chat + simple file tasks)"),
+    ("qwen3:4b", "Thinking · 4–6 GB VRAM (~2.6 GB, slower but best small model for file tasks)"),
     ("qwen2.5vl:3b", "Vision + chat · 6+ GB VRAM (~3.2 GB, sees screen + tools)"),
     ("qwen3-vl:8b-instruct", "Top tier · 10–16 GB+ VRAM (~6.2 GB, vision + fast chat)"),
 ]
@@ -122,7 +122,8 @@ def recommended_num_ctx(specs: HardwareSpecs) -> int:
         return 8192
     if vram >= MIN_VRAM_GB:
         return 4096
-    return 2048
+    # Buddy's instructions and tool list alone take about 1,430 tokens, so 2048 leaves no room to read a file.
+    return 4096 if specs.ram_gb >= 7.0 else 2048
 
 
 def model_fits_vram(model_name: str, specs: HardwareSpecs) -> bool:
@@ -299,7 +300,7 @@ def recommend_model(specs: HardwareSpecs) -> ModelRecommendation:
             reasoning_model="qwen2.5:3b",
             coding_model="qwen2.5-coder:1.5b",
             reason=f"Less than 2 GB VRAM detected, so Buddy recommends lightweight qwen2.5:1.5b for responsive CPU chat (default floor is qwen2.5:0.5b).",
-            note="For faster responses, choose qwen2.5:0.5b or a PC with a 4 GB+ GPU.",
+            note="For faster chat, choose qwen2.5:0.5b. For file tasks, qwen2.5:3b succeeds more often but answers slower.",
             profile_tier="Lite",
             num_ctx=ctx,
         )
@@ -401,6 +402,11 @@ def run_install_benchmark(model_name: str | None = None, *, save: bool = True) -
 
 def pull_model(model_name: str, on_progress=None) -> None:
     """Pull an Ollama model via /api/pull, streaming status updates to on_progress(percent, status_text)."""
+    import net_policy
+
+    blocked = net_policy.refuse("downloading a model", model_name)   # Ollama, not this process, does the download
+    if blocked:
+        raise RuntimeError(blocked)
     url = f"{LLM.host.rstrip('/')}/api/pull"
     body = json.dumps({"name": model_name, "stream": True}).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})

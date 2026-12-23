@@ -8,6 +8,7 @@ import sys
 from dataclasses import dataclass, field
 
 import mcp_client
+import net_policy
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,9 @@ def missing_runtime(server: CatalogServer) -> str:
 def install_runtime(server: CatalogServer) -> str:
     """Install Node.js or uv. Returns "" on success or an error message."""
     name, winget_id, brew_pkg = RUNTIMES[server.command]
+    blocked = net_policy.refuse(f"installing {name}")
+    if blocked:
+        return blocked
     if sys.platform == "win32":
         cmd = ["winget", "install", "--id", winget_id, "-e", "--source", "winget", "--silent",
                "--accept-package-agreements", "--accept-source-agreements"]

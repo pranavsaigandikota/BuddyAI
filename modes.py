@@ -150,16 +150,19 @@ class ModeManager:
     def __init__(self, config_path: Path = MODE_FILE, data_root: Path = DATA_DIR) -> None:
         self.config_path = config_path
         self.data_root = data_root
+        self.load_error = ""          # why the saved mode could not be read; the network stays off until it is fixed
         self._state = self._load()
 
     def _load(self) -> dict[str, Any]:
         try:
             if self.config_path.is_file():
                 data = json.loads(self.config_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
+                SetupMode(str(data.get("mode", SetupMode.OPEN.value)).lower())
+                return data
+        except Exception as e:
+            # Falling back to Open here would silently unlock a Regulated PC.
+            self.load_error = (f"The saved setup mode could not be read ({type(e).__name__}), so Buddy stays offline. "
+                               "Choose a setup mode again in Settings.")
         return {
             "mode": SetupMode.OPEN.value,
             "setup_wizard_done": False,
@@ -170,12 +173,23 @@ class ModeManager:
 
     def _save(self) -> None:
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        tmp = self.config_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        os.replace(tmp, self.config_path)      # an interrupted write must not leave half a policy behind
+
+    def chosen_regulated(self) -> bool:
+        """Regulated by the saved choice or environment, leaving out what an administrator policy adds."""
+        return SetupMode.REGULATED.value in (self._state.get("mode"), (os.environ.get("JARVIS_MODE") or "").lower())
 
     @property
     def mode(self) -> SetupMode:
-        env = os.environ.get("JARVIS_MODE")
-        raw = env or self._state.get("mode", SetupMode.OPEN.value)
+        import net_policy
+
+        saved = self._state.get("mode", SetupMode.OPEN.value)
+        # An environment variable may choose a mode, but never lift a Regulated lock.
+        if SetupMode.REGULATED.value in (saved, net_policy.current().mode):
+            return SetupMode.REGULATED
+        raw = net_policy.current().mode or os.environ.get("JARVIS_MODE") or saved
         try:
             return SetupMode(str(raw).lower())
         except ValueError:
@@ -210,12 +224,20 @@ class ModeManager:
     def set_mode(self, new_mode: SetupMode, *, admin_authorized: bool = False) -> tuple[bool, str]:
         if self.mode == SetupMode.REGULATED and new_mode != SetupMode.REGULATED and not admin_authorized:
             return False, "Regulated mode is locked by an administrator. Admin authorization is required to leave."
+        import net_policy
+
+        required = net_policy.current().mode
+        if required and new_mode.value != required:
+            return False, f"Your administrator requires {required} mode on this PC."
         self._state["mode"] = new_mode.value
         self._state["setup_wizard_done"] = True
         if new_mode == SetupMode.REGULATED:
             self._state["custom_overrides"] = {}
         self._save()
+        self.load_error = ""
         self.workspace_dir(new_mode)
+        if self is globals().get("mode_manager"):
+            net_policy.reload()
         return True, f"Switched to {MODE_DESCRIPTIONS[new_mode][0]} mode."
 
     def set_protection_override(self, key: str, value: Any) -> tuple[bool, str]:

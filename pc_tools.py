@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import html
+import inspect
 import json
 import os
 import re
@@ -17,11 +18,13 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
 import howto
 import mcp_client
+import net_policy
 from config import DATA_DIR, LLM
 
 RESEARCH_FILE = DATA_DIR / "research.json"
@@ -59,6 +62,26 @@ DEEP_RESEARCH_NUDGE = """Not enough research yet ({steps} tool calls, {searches}
 
 FORMAT_PROMPT = "Format with Markdown: short headings, bullet lists, **bold** key terms. No horizontal rules or block quotes."
 
+TOOL_NUDGE = ("You have not used a tool yet, and the path in my request exists on this PC. Use your tools now to do it or to look "
+              "it up. Answer only from what the tools return.")
+
+_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\n\"<>|*?]+")
+
+
+def names_existing_path(text: str) -> bool:
+    """True when the text contains a path that exists on this PC. Trailing words are dropped until one matches."""
+    for hit in _PATH_RE.findall(text or "")[:5]:
+        words = hit.split(" ")
+        for end in range(len(words), max(0, len(words) - 12), -1):
+            candidate = " ".join(words[:end]).rstrip(" .,;:!?'\")")
+            try:
+                if len(candidate) > 3 and os.path.exists(candidate):
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
 WEAK_PC_CONTROL_PROMPT = """Weak-PC computer control mode (no usable GPU):
 - Use shell commands and file APIs first, then Windows UI Automation. Screenshots are off by default and a last resort.
 - Do one step at a time and verify the result before taking the next step.
@@ -84,9 +107,11 @@ TOOLS = [
         {"path": _S, "content": _S}, ["path", "content"]),
     _fn("edit_file", "Replace an exact piece of text in a file on this PC with new text.",
         {"path": _S, "old_text": _S, "new_text": _S}, ["path", "old_text", "new_text"]),
-    _fn("move_path", "Move or rename a file or folder on this PC.",
+    _fn("move_path", "Move or rename a file or folder on this PC. The source may use a wildcard such as C:\\folder\\*.log to move "
+        "several files into a destination folder, which is created if needed.",
         {"source": _S, "destination": _S}, ["source", "destination"]),
-    _fn("delete_path", "Delete a file or folder on this PC.", {"path": _S}, ["path"]),
+    _fn("delete_path", "Delete a file on this PC. The path may use a wildcard such as C:\\folder\\*.tmp to delete "
+        "only the files that match.", {"path": _S}, ["path"]),
     _fn("find_files", "Find files or folders by name (wildcards allowed, e.g. *.py or *report*) under a folder, "
         "the user's home folder by default.", {"name": _S, "folder": _S}, ["name"]),
     _fn("search_text", "Search inside the text files under a folder for a word or phrase.", {"query": _S, "folder": _S},
@@ -163,7 +188,9 @@ def set_research_model(name: str) -> None:
 
 def installed_models() -> set[str]:
     try:
-        return {m.get("name", "") for m in _ollama("/api/tags").get("models", []) if m.get("name")}
+        # Used to pick a model automatically, so leave out ones that would send the chat to ollama.com.
+        return {m.get("name", "") for m in _ollama("/api/tags").get("models", [])
+                if m.get("name") and not net_policy.is_remote_model(m)}
     except Exception:
         return set()
 
@@ -325,6 +352,17 @@ def unload(model: str) -> None:
         pass
 
 
+_BUILD_TOOLS = frozenset({"audit_website", "verify_backend", "plan_fullstack_app", "build_comment", "check_build_iteration"})
+_BUILD_RE = re.compile(r"\b(web ?sites?|web ?apps?|web ?pages?|landing|frontend|front-end|backend|back-end|full-?stack|app|api|html|css|build session)\b", re.I)
+
+
+def tools_for(user_text: str, tool_set: str = "full") -> list[dict]:
+    """Tools to describe to the model. "lean" leaves out the site-building tools unless the request is about that."""
+    if tool_set == "lean" and not _BUILD_RE.search(user_text or ""):
+        return [t for t in all_tools() if t["function"]["name"] not in _BUILD_TOOLS]
+    return all_tools()
+
+
 def all_tools() -> list[dict]:
     """Built-in PC + web tools plus all tools from enabled MCP servers."""
     return TOOLS + mcp_client.manager.ollama_tools()
@@ -335,6 +373,7 @@ def describe(name: str, args: dict) -> str:
     if name.startswith("mcp__"):
         parts = name.split("__", 2)
         return f"Using {parts[1]}: {parts[2]}" if len(parts) == 3 else name
+    args = {k: v if isinstance(v, str) else str(v) for k, v in args.items()}    # models sometimes send lists or numbers
     a = args.get("path") or args.get("folder") or args.get("source") or args.get("target") or ""
     short = Path(a).name or a
     site = re.sub(r"^https?://(www\.)?", "", args.get("url", ""))[:60]
@@ -367,6 +406,32 @@ def _walk(root: Path, deadline: float):
             return
 
 
+def _nearby(p: Path) -> str:
+    """What the closest existing folder holds, so the model can correct a wrong name instead of guessing again."""
+    folder = p.parent
+    while not folder.is_dir() and folder != folder.parent:
+        folder = folder.parent
+    try:
+        names = sorted(e.name + ("\\" if e.is_dir() else "") for e in folder.iterdir())
+    except OSError:
+        return "Use find_files to locate it."
+    more = f" and {len(names) - 20} more" if len(names) > 20 else ""
+    return f"{folder} contains: {', '.join(names[:20])}{more}." if names else f"{folder} is empty."
+
+
+def _matches(p: Path) -> list[Path] | None:
+    """Files a wildcard path stands for, or None when the path has no wildcard. Folders are never matched."""
+    if not any(c in p.name for c in "*?") or p.exists():
+        return None
+    if not p.parent.is_dir():
+        return []
+    return sorted(e for e in p.parent.iterdir() if e.is_file() and fnmatch.fnmatch(e.name.lower(), p.name.lower()))
+
+
+def deletes_folder(name: str, args: dict) -> bool:
+    return name == "delete_path" and _path(str((args or {}).get("path") or ".")).is_dir()
+
+
 def list_folder(path: str) -> str:
     p = _path(path)
     if not p.is_dir():
@@ -385,7 +450,7 @@ def read_file(path: str, start_line: int = 1) -> str:
     if p.is_dir():
         return list_folder(str(p))
     if not p.is_file():
-        return f"File not found: {p}. Use find_files to locate it."
+        return f"File not found: {p}. {_nearby(p)}"
     suffix = p.suffix.lower()
     try:
         if suffix == ".pdf":
@@ -418,12 +483,25 @@ def read_file(path: str, start_line: int = 1) -> str:
     return f"{p}\n" + "\n".join(out) + more
 
 
+def _write_or_restore(p: Path, text: str) -> None:
+    """Write a file, putting the old content back if the write fails part way, for example on a full disk."""
+    before = p.read_bytes() if p.is_file() else None
+    try:
+        p.write_text(text, encoding="utf-8")
+    except OSError:
+        if before is not None:
+            p.write_bytes(before)
+        else:
+            p.unlink(missing_ok=True)
+        raise
+
+
 def write_file(path: str, content: str) -> str:
     from safety_gate import gate
     p = _path(path)
     op_id = gate.undo_mgr.snapshot("write_file", p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
+    _write_or_restore(p, content)
     if p.read_text(encoding="utf-8") != content.replace("\r\n", "\n").replace("\r", "\n"):
         return f"Verification failed after writing {p}."
     gate.undo_mgr.record_post_state(op_id, p)
@@ -434,13 +512,15 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
     from safety_gate import gate
     p = _path(path)
     if not p.is_file():
-        return f"File not found: {p}"
+        return f"File not found: {p}. {_nearby(p)}"
     text = p.read_text(encoding="utf-8", errors="replace")
-    if old_text not in text:
-        return f"Could not find the exact old_text in {p}."
+    if not old_text or old_text not in text:
+        why = "old_text was empty" if not old_text else "Could not find the exact old_text"
+        shown = f"The file contains:\n{text[:1500]}" if len(text) <= 1500 else "Read the file first."
+        return f"Could not edit {p}. {why}. Copy old_text exactly from the file. {shown}"
     op_id = gate.undo_mgr.snapshot("edit_file", p)
     updated = text.replace(old_text, new_text, 1)
-    p.write_text(updated, encoding="utf-8")
+    _write_or_restore(p, updated)
     if p.read_text(encoding="utf-8") != updated.replace("\r\n", "\n").replace("\r", "\n"):
         return f"Verification failed after editing {p}."
     gate.undo_mgr.record_post_state(op_id, p)
@@ -450,8 +530,19 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
 def move_path(source: str, destination: str) -> str:
     from safety_gate import gate
     src, dst = _path(source), _path(destination)
+    several = _matches(src)
+    if several is not None:
+        if not several:
+            return f"Not found: {src}. {_nearby(src)}"
+        if dst.is_file():
+            return f"Action withheld. {dst} is a file, so it can't hold several files."
+        return "\n".join(move_path(str(f), str(dst / f.name)) for f in several)
     if not src.exists():
-        return f"Not found: {src}"
+        return f"Not found: {src}. {_nearby(src)}"
+    # "Move a.log to archive" means into that folder. Without this it would become a file named archive.
+    as_folder = destination.rstrip().endswith(("/", "\\")) or (src.suffix and not dst.suffix and dst.name != src.stem)
+    if src.is_file() and (dst.is_dir() or (as_folder and not dst.exists())):
+        dst = dst / src.name
     if dst.exists() or dst.is_symlink():
         return f"Action withheld. Destination already exists: {dst}."
     op_id = gate.undo_mgr.snapshot("move_path", src, dst)
@@ -463,11 +554,38 @@ def move_path(source: str, destination: str) -> str:
     return f"Verified move from {src} to {moved}."
 
 
-def delete_path(path: str) -> str:
+_warned_folders: set[str] = set()
+
+
+def _delete_refusal(name: str, args: dict) -> str:
+    """Small models asked to delete some files often delete the folder they are in, so the first try is always refused.
+
+    whole_folder is left out of the tool description, and counts only after this refusal: when it was described, a 1.5B
+    model set it straight away. The user still approves the deletion separately, with the number of files shown.
+    """
+    if not deletes_folder(name, args):
+        return ""
+    p = _path(str(args.get("path") or "."))
+    key = str(p.resolve()).lower()
+    if not any(p.iterdir()) or (key in _warned_folders and str(args.get("whole_folder")).lower() == "true"):
+        return ""
+    _warned_folders.add(key)
+    return (f"Action withheld. {p} is a folder, and nothing was deleted. {_nearby(p / '_')} To delete some of its files, use their "
+            "paths or a wildcard such as *.tmp. Set whole_folder to true only if the user asked to delete the folder itself.")
+
+
+def delete_path(path: str, whole_folder: bool = False) -> str:
     from safety_gate import gate
+    refusal = _delete_refusal("delete_path", {"path": path, "whole_folder": whole_folder})
+    if refusal:
+        return refusal
     p = _path(path)
+    _warned_folders.discard(str(p.resolve()).lower())
+    several = _matches(p)
+    if several:
+        return "\n".join(delete_path(str(f)) for f in several)
     if not p.exists():
-        return f"Not found: {p}"
+        return f"Not found: {p}. {_nearby(p)}"
     op_id = gate.undo_mgr.snapshot("delete_path", p)
     if p.is_dir():
         shutil.rmtree(p)
@@ -489,7 +607,7 @@ def find_files(name: str, folder: str = "") -> str:
                 hits.append(str(dirpath / n) + ("\\" if n in dirnames else ""))
         if len(hits) >= 80:
             break
-    return "\n".join(hits[:80]) if hits else f"No matches for {name} under {root}"
+    return "\n".join(hits[:80]) if hits else f"No matches for {name} under {root}. {_nearby(root / '_')}"
 
 
 def search_text(query: str, folder: str) -> str:
@@ -513,6 +631,9 @@ def search_text(query: str, folder: str) -> str:
 
 
 def run_powershell(command: str, cwd: str = "") -> str:
+    blocked = net_policy.refuse_program("a PowerShell command")
+    if blocked:
+        return blocked
     work_dir = _path(cwd) if cwd else DEFAULT_WORK_DIR
     if not cwd:
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -537,6 +658,8 @@ def open_app_or_url(target: str) -> str:
     t = (target or "").strip()
     if not t:
         return "Nothing to open."
+    if net_policy.is_web_target(t) and not net_policy.url_allowed(t):
+        return net_policy.refuse("opening a web page", t)
     if os.name == "nt":
         os.startfile(t)
     elif os.uname().sysname == "Darwin":
@@ -553,17 +676,14 @@ def _client() -> httpx.AsyncClient:
 
 
 def _network_allowed() -> bool:
-    try:
-        from modes import mode_manager
+    from modes import mode_manager
 
-        return bool(mode_manager.policy().network_cloud_allowed)
-    except Exception:
-        return True
+    return not net_policy.offline() and bool(mode_manager.policy().network_cloud_allowed)
 
 
 def web_search(query: str) -> str:
     if not _network_allowed():
-        return "Blocked: outbound web search is disabled in Regulated mode."
+        return net_policy.refuse("web search", always=True)
     async def go() -> str:
         async with _client() as c:
             urls, snippets = await howto._search(c, query)
@@ -574,7 +694,7 @@ def web_search(query: str) -> str:
 
 def read_webpage(url: str) -> str:
     if not _network_allowed():
-        return "Blocked: outbound web access is disabled in Regulated mode."
+        return net_policy.refuse("reading a web page", url, always=True)
     async def go() -> str:
         async with _client() as c:
             r = await c.get(url)
@@ -637,12 +757,41 @@ _RUN = {
 
 _READ_ONLY = frozenset({
     "list_folder", "read_file", "find_files", "search_text", "web_search", "read_webpage",
-    "open_app_or_url", "audit_website", "verify_backend", "plan_fullstack_app", "check_build_iteration",
+    "audit_website", "verify_backend", "plan_fullstack_app", "check_build_iteration",
 })
-def needs_approval(name: str, args: dict) -> str:
+def _user_named(target: str, user_text: str) -> bool:
+    """True when the user's own words name what is about to be opened."""
+    said = (user_text or "").lower()
+    t = (target or "").strip().lower()
+    if not t or not said:
+        return False
+    if t in said:
+        return True
+    if net_policy.is_web_target(t):
+        # The address must not carry anything extra, or a page could smuggle data out in a link the user half asked for.
+        parts = urlsplit(t if "://" in t else f"//{t}")
+        if parts.path.strip("/") or parts.query or parts.fragment or parts.username:
+            return False
+        labels = (parts.hostname or "").removeprefix("www.").split(".")
+        return len(labels) == 2 and re.search(rf"\b{re.escape(labels[0])}\b", said) is not None
+    return re.search(rf"\b{re.escape(Path(t).name.removesuffix('.exe'))}\b", said) is not None
+
+
+def needs_approval(name: str, args: dict, user_text: str = "") -> str:
     """Only explicitly registered read-only tools may run unattended."""
+    if name == "open_app_or_url":
+        # Opening runs a program or sends a request, so a web page or file must not be able to trigger it.
+        target = str((args or {}).get("target") or "")
+        return "" if _user_named(target, user_text) else f"Open this on your PC:\n{target}"
     if name in _READ_ONLY:
         return ""
+    if name == "delete_path":
+        p = _path(str((args or {}).get("path") or "."))
+        if p.is_dir():
+            count = sum(len(files) for _d, _n, files in os.walk(p))
+            return f"Delete this whole folder and the {count} files in it:\n{p}"
+        files = _matches(p)
+        return "Delete:\n" + "\n".join(str(f) for f in (files or [p]))
     return f"Confirm {name}:\n{json.dumps(args or {}, ensure_ascii=False, indent=2)}"
 
 
@@ -664,7 +813,10 @@ def run(
     prov = provenance if provenance is not None else Provenance.TRUSTED_USER
     tier = classify_risk(name, args)
     t0 = time.perf_counter()
-    action = needs_approval(name, args)
+    refusal = _delete_refusal(name, args)
+    if refusal:
+        return refusal                                      # before asking the user to approve it
+    action = needs_approval(name, args, user_text)
     if action and approve is None:
         return "Action withheld. User approval is required."
 
@@ -683,7 +835,8 @@ def run(
         args,
         user_text=user_text or ("approved" if approve is not None else ""),
         provenance=prov,
-        approve_cb=approve if action else None,
+        # For a deletion, show the files it will remove rather than the raw arguments.
+        approve_cb=((lambda _summary: approve(action)) if name == "delete_path" else approve) if action else None,
         source="workspace",
     )
     if not allowed:
@@ -702,7 +855,9 @@ def run(
         if fn is None:
             return f"Unknown tool {name}."
         try:
-            out = fn(**{k: v for k, v in (args or {}).items() if v not in (None, "")})
+            # Models send "" for options they don't use, but an empty value for a required one is meant.
+            optional = {k for k, v in inspect.signature(fn).parameters.items() if v.default is not inspect.Parameter.empty}
+            out = fn(**{k: v for k, v in (args or {}).items() if v is not None and not (v == "" and k in optional)})
         except TypeError as e:
             out = f"Bad arguments for {name}: {e}"
         except Exception as e:

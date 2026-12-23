@@ -190,15 +190,19 @@ def test_uninstaller_is_ascii_and_removes_venv(tmp_path: Path):
     assert (app_dir / "data" / "settings.json").exists()
 
 
-def test_auto_runtime_profiles_scale_across_hardware_tiers():
+def test_auto_runtime_profiles_scale_across_hardware_tiers(monkeypatch):
     import auto_runtime
     import hw_setup
 
     cpu_only = hw_setup.HardwareSpecs("Intel UHD", 1.0, 8.0, "i3", 4, False)
     p_cpu = auto_runtime.build_runtime_profile(cpu_only)
     assert p_cpu.max_loaded_models == 1
-    assert p_cpu.num_ctx == 2048
+    assert p_cpu.num_ctx == 4096   # Buddy's own instructions and tools take about 1,430 tokens
     assert p_cpu.ollama_env()["OLLAMA_KV_CACHE_TYPE"] == "q8_0"
+    monkeypatch.delenv("LLAMA_ARG_CACHE_RAM", raising=False)
+    assert p_cpu.ollama_env()["LLAMA_ARG_CACHE_RAM"] == "512"        # 1/16 of 8 GB
+    monkeypatch.setenv("LLAMA_ARG_CACHE_RAM", "2000")
+    assert p_cpu.ollama_env()["LLAMA_ARG_CACHE_RAM"] == "2000"       # the user's own value wins
 
     gtx1650 = hw_setup.HardwareSpecs("NVIDIA GeForce GTX 1650", 4.0, 8.0, "i5-9300H", 8, True)
     p_4gb = auto_runtime.build_runtime_profile(gtx1650)

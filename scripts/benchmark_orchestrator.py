@@ -1,4 +1,7 @@
-"""Comparative benchmark harness for the Multi-Model Orchestrator.
+"""Simulation of the experimental multi-model orchestrator.
+
+Every model here is a ``MockAdapter`` with made-up latency and quality, and the app does not use this engine. Use it to
+study the scheduling policy, not as a performance claim. ``benchmarks/run.py`` measures the real agent.
 
 Compares three strategies under identical mixed + oscillating + burst traffic:
   1. adaptive_controller : Constrained Utility Router + Value-Density Eviction + Dwell/Cooldown + Dual Ascent

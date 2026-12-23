@@ -29,6 +29,7 @@ import win32gui
 import win32process
 import psutil
 
+import net_policy
 from config import ACTIONS, MEMORY
 from core import Status, bus, state
 
@@ -999,6 +1000,8 @@ class ActionEngine:
         if kind == "open_url":
             if not re.match(r"^https?://", target):
                 target = "https://" + target
+            if not net_policy.url_allowed(target):
+                return net_policy.refuse("opening a web page", target)
             os.startfile(target)
             return f"Opened {target}."
         if kind in {"focus_window", "minimize_window", "maximize_window"}:
@@ -1069,6 +1072,10 @@ class ActionEngine:
         workdir = Path(cwd).expanduser() if cwd else Path.home()
         if not workdir.is_dir():
             workdir = Path.home()
+
+        blocked = net_policy.refuse_program("a PowerShell command")
+        if blocked:
+            return blocked
 
         def _run() -> str:
             try:

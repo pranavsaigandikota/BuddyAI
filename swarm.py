@@ -36,6 +36,7 @@ from PIL import Image
 
 import apps
 import howto
+import net_policy
 import skills
 from computer_use import BLOCK_NOTE, BLOCKED_TARGET, CHECKOUT_URL, Step, TaskResult
 from config import AGENT, DATA_DIR
@@ -429,6 +430,9 @@ class BrowserHub:
         """quiet: a scheduled routine; runs invisibly unless the user's own agents already have the browser on screen.
         visible: force a mode (teach mode needs a real window)."""
         want = visible if visible is not None else (self.want_visible() and not quiet)
+        blocked = net_policy.refuse_program("the agent browser")
+        if blocked:
+            raise RuntimeError(blocked)
         async with self._lock:
             if self.ctx is not None:
                 try:
@@ -1105,6 +1109,10 @@ class Swarm:
 
     def start(self, goal: str, origin: dict | None = None, mode: str = "auto") -> str:
         goal = goal.strip()
+        if mode != "desktop":
+            blocked = net_policy.refuse_program("a browser agent")
+            if blocked:
+                return blocked
         for j in self.jobs.values():
             if difflib.SequenceMatcher(None, j.goal.lower(), goal.lower()).ratio() > 0.85:
                 return f"Already working on that (job {j.id}: {j.goal}). It reports when done; don't start it again."

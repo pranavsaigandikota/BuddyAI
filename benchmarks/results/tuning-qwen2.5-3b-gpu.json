@@ -1,0 +1,140 @@
+{
+ "environment": {
+  "date": "2026-12-23",
+  "buddy": "e344894-dirty",
+  "python": "3.11.16",
+  "os": "Windows-10-10.0.26300-SP0",
+  "cpu": "Intel64 Family 6 Model 183 Stepping 1, GenuineIntel",
+  "logical_cpus": 32,
+  "ram_gb": 63.8,
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "vram_gb": 16.0,
+  "ollama": "0.40.25",
+  "model": "qwen2.5:3b",
+  "digest": "357c53fb659c",
+  "quantization": "Q4_K_M",
+  "num_ctx": 4096,
+  "model_on_gpu_mb": 2305
+ },
+ "train": {
+  "active": {
+   "passed": 7,
+   "runs": 12,
+   "success": 0.583,
+   "ci95": [
+    0.32,
+    0.807
+   ],
+   "median_s": 1.06,
+   "p90_s": 1.78,
+   "peak_ram_mb": 1272,
+   "tool_calls": 2
+  },
+  "{\"temperature\": 0.0}": {
+   "passed": 8,
+   "runs": 12,
+   "success": 0.667,
+   "ci95": [
+    0.391,
+    0.862
+   ],
+   "median_s": 0.85,
+   "p90_s": 1.94,
+   "peak_ram_mb": 1272,
+   "tool_calls": 1.8
+  },
+  "{\"temperature\": 0.3}": {
+   "passed": 8,
+   "runs": 12,
+   "success": 0.667,
+   "ci95": [
+    0.391,
+    0.862
+   ],
+   "median_s": 1.15,
+   "p90_s": 2.91,
+   "peak_ram_mb": 1272,
+   "tool_calls": 7.3
+  },
+  "{\"strategy\": \"recheck\"}": {
+   "passed": 11,
+   "runs": 12,
+   "success": 0.917,
+   "ci95": [
+    0.646,
+    0.985
+   ],
+   "median_s": 2.42,
+   "p90_s": 4.73,
+   "peak_ram_mb": 1272,
+   "tool_calls": 3.7
+  },
+  "{\"strategy\": \"team\"}": {
+   "passed": 7,
+   "runs": 12,
+   "success": 0.583,
+   "ci95": [
+    0.32,
+    0.807
+   ],
+   "median_s": 4.25,
+   "p90_s": 6.54,
+   "peak_ram_mb": 1281,
+   "tool_calls": 6.8
+  },
+  "{\"temperature\": 0.0, \"strategy\": \"recheck\"}": {
+   "passed": 7,
+   "runs": 12,
+   "success": 0.583,
+   "ci95": [
+    0.32,
+    0.807
+   ],
+   "median_s": 2.54,
+   "p90_s": 3.73,
+   "peak_ram_mb": 1273,
+   "tool_calls": 3.3
+  }
+ },
+ "heldout": {
+  "active": {
+   "passed": 12,
+   "runs": 36,
+   "success": 0.333,
+   "ci95": [
+    0.202,
+    0.497
+   ],
+   "median_s": 0.8,
+   "p90_s": 1.87,
+   "peak_ram_mb": 1411,
+   "tool_calls": 1.9
+  },
+  "{\"strategy\": \"recheck\"}": {
+   "passed": 17,
+   "runs": 36,
+   "success": 0.472,
+   "ci95": [
+    0.32,
+    0.63
+   ],
+   "median_s": 2.46,
+   "p90_s": 4.76,
+   "peak_ram_mb": 1411,
+   "tool_calls": 3.9
+  }
+ },
+ "candidate": "{\"strategy\": \"recheck\"}",
+ "decision": {
+  "runs": 36,
+  "wins": 5,
+  "losses": 0,
+  "p": 0.0312,
+  "slowdown": 2.494,
+  "ram_growth": 1.0,
+  "baseline_passed": 12,
+  "candidate_passed": 17,
+  "accepted": false,
+  "reason": "It takes 2.49x as long; the limit is 1.5x."
+ }
+}

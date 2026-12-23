@@ -648,7 +648,11 @@ def _ensure_proxy() -> None:
     # Proxy root often 404s; anything answering on 8189 means it is already up.
     if _http_alive(PROXY_URL + "/") or _up(PROXY_URL + "/system_stats"):
         return
+    import net_policy
+
     if not PROXY_PY.is_file():
+        if net_policy.offline():
+            raise RuntimeError(net_policy.refuse("installing the video proxy"))
         subprocess.run(["python", "-m", "venv", str(OPENJUTSU / ".venv-proxy")], cwd=OPENJUTSU, check=True)
         subprocess.run([str(PROXY_PY), "-m", "pip", "install", "comfy-api-proxy==0.1.6"], cwd=OPENJUTSU, check=True)
         subprocess.run([str(PROXY_PY), "patch_proxy.py"], cwd=OPENJUTSU, check=True)
@@ -671,7 +675,11 @@ def _ensure_app() -> None:
             "COMFY_BASE_URL=http://127.0.0.1:8189\nCOMFY_API_KEY=\nCOMFYUI_URL=http://127.0.0.1:8188\nOPENJUTSU_PASSWORD=\n",
             encoding="utf-8",
         )
+    import net_policy
+
     if not (OPENJUTSU / "node_modules").is_dir():
+        if net_policy.offline():
+            raise RuntimeError(net_policy.refuse("installing the video app"))
         subprocess.run(["npm", "ci"], cwd=OPENJUTSU, check=True, shell=True)
     if not (OPENJUTSU / ".next").is_dir():
         subprocess.run(["npm", "run", "build"], cwd=OPENJUTSU, check=True, shell=True)

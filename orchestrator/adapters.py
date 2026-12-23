@@ -9,6 +9,7 @@ from typing import Any, Protocol
 
 import httpx
 
+import net_policy
 from orchestrator.models import (
     AdapterError,
     InferenceResponse,
@@ -88,6 +89,7 @@ class OllamaAdapter:
             return False
 
     async def load(self, model_id: str, deadline_s: float) -> float:
+        net_policy.check_model(model_id)
         t0 = time.monotonic()
         try:
             r = await self._client.post(

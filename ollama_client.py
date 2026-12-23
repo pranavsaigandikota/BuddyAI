@@ -18,6 +18,7 @@ import urllib.request
 import httpx
 
 import cloud_brain
+import net_policy
 from config import LLM
 
 log = logging.getLogger("jarvis.ollama")
@@ -100,6 +101,7 @@ def _strip_think_if_needed(body: dict, err_text: str) -> bool:
 
 def post_chat_sync(host: str, body: dict, timeout: int = 300) -> dict:
     """Synchronous ``POST /api/chat`` with automatic fallback for older Ollama versions."""
+    net_policy.check_model(body.get("model"))
     base = host.rstrip("/")
     supports_schema = _JSON_SCHEMA_SUPPORT_CACHE.get(base, True)
     req_body = dict(body)
@@ -238,7 +240,9 @@ class OllamaClient:
 
         # Prefer models that can actually execute Buddy's tool calls. Ollama's
         # capabilities endpoint is optional on older servers; unknown is not a rejection.
-        chat_entries = [m for m in raw_models if m.get("name") and not _is_embed_model(m["name"])]
+        # Cloud entries are tiny stubs, so "smallest installed" would pick one and send the chat to ollama.com.
+        chat_entries = [m for m in raw_models if m.get("name") and not _is_embed_model(m["name"])
+                        and not net_policy.is_remote_model(m)]
         chat_entries.sort(key=lambda m: int(m.get("size") or 0))
         candidates.extend(m["name"] for m in chat_entries if m["name"] not in candidates)
         unsupported = []
@@ -295,6 +299,7 @@ class OllamaClient:
     def _payload(self, messages, tools, options, stream, fmt) -> dict:
         from openjutsu import gpu_reserved
 
+        net_policy.check_model(self.model)
         cleaned = self._clean_messages(messages)
         cleaned, compat_fmt = _apply_format_compat(cleaned, fmt, self.supports_json_schema_format)
         keep_alive: int | str = LLM.keep_alive
