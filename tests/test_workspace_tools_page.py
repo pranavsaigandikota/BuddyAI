@@ -13,6 +13,7 @@ def test_tools_and_mcp_page_opens_and_refreshes():
     app = QApplication.instance() or QApplication([])
     with (
         patch.object(workspace, "list_chat_models", return_value=[]),
+        patch("auto_runtime.list_models_detailed", return_value=[]),
         patch.object(workspace.WorkspaceWindow, "_check_ollama"),
         patch.object(workspace.resource_monitor.monitor, "subscribe"),
         patch.object(workspace.resource_monitor.monitor, "start"),

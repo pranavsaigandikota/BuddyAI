@@ -5,6 +5,7 @@ The native API (not the OpenAI-compatible one) is used because it supports
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -59,6 +60,35 @@ def _apply_format_compat(
     else:
         patched.insert(0, {"role": "system", "content": instruction})
     return patched, "json"
+
+
+def _friendly_http_error(status: int, text: str) -> str:
+    low = (text or "").lower()
+    if status == 400:
+        if _is_format_object_error(text):
+            return "Your Ollama version is outdated for structured output; Buddy switched to compatibility mode."
+        return f"The AI backend rejected the request (HTTP 400): {text[:180]}"
+    if status == 404:
+        return "The requested AI model isn't installed yet. Buddy can fall back to an installed model."
+    if status == 429:
+        return "The AI backend is busy right now (HTTP 429). Retrying shortly."
+    if status >= 500:
+        return f"The AI backend hit a temporary error (HTTP {status})."
+    return f"chat failed ({status}): {text[:240]}"
+
+
+def _retry_after_s(headers: Any, attempt: int) -> float:
+    raw = None
+    try:
+        raw = headers.get("retry-after")
+    except Exception:
+        pass
+    if raw:
+        try:
+            return min(3.0, max(0.25, float(raw)))
+        except ValueError:
+            pass
+    return min(2.0, 0.35 * (2 ** attempt))
 
 
 def _strip_think_if_needed(body: dict, err_text: str) -> bool:
@@ -323,7 +353,7 @@ class OllamaClient:
                 try:
                     stream_ctx = self._client.stream("POST", "/api/chat", json=body)
                     r = await stream_ctx.__aenter__()
-                except httpx.ConnectError as conn_err:
+                except (httpx.ConnectError, httpx.TimeoutException) as conn_err:
                     if attempt == 0:
                         try:
                             import auto_runtime
@@ -333,12 +363,24 @@ class OllamaClient:
                                 continue
                         except Exception:
                             pass
-                    raise OllamaError(f"Ollama unreachable: {conn_err}") from conn_err
+                    raise OllamaError(f"Ollama unreachable or timed out: {conn_err}") from conn_err
                 try:
                     if r.status_code != 200:
                         err = (await r.aread()).decode(errors="replace")
                         if attempt < 2 and "think" in err.lower() and self.supports_think_flag:
                             self.supports_think_flag = False
+                            continue
+                        if attempt < 2 and r.status_code == 404:
+                            try:
+                                fallback = await self.resolve_model()
+                                if fallback != self.model:
+                                    log.warning("model %s missing (404); auto-switched to %s", self.model, fallback)
+                                    self.model = active_model = fallback
+                                    continue
+                            except Exception:
+                                pass
+                        if attempt < 2 and r.status_code in (429, 500, 502, 503, 504):
+                            await asyncio.sleep(_retry_after_s(r.headers, attempt))
                             continue
                         try:
                             import auto_runtime
@@ -351,7 +393,7 @@ class OllamaClient:
                             )
                         except Exception:
                             pass
-                        raise OllamaError(f"chat failed ({r.status_code}): {err[:300]}")
+                        raise OllamaError(_friendly_http_error(r.status_code, err))
                     async for line in r.aiter_lines():
                         if not line.strip():
                             continue
@@ -475,7 +517,7 @@ class OllamaClient:
             for attempt in range(3):
                 try:
                     r = await self._client.post("/api/chat", json=self._payload(messages, tools, options, False, fmt))
-                except httpx.ConnectError as conn_err:
+                except (httpx.ConnectError, httpx.TimeoutException) as conn_err:
                     if attempt == 0:
                         try:
                             import auto_runtime
@@ -485,7 +527,7 @@ class OllamaClient:
                                 continue
                         except Exception:
                             pass
-                    raise OllamaError(f"Ollama unreachable: {conn_err}") from conn_err
+                    raise OllamaError(f"Ollama unreachable or timed out: {conn_err}") from conn_err
                 if r.status_code != 200:
                     err = r.text
                     if attempt < 2 and isinstance(fmt, dict) and self.supports_json_schema_format and _is_format_object_error(err):
@@ -495,6 +537,18 @@ class OllamaClient:
                         continue
                     if attempt < 2 and "think" in err.lower() and self.supports_think_flag:
                         self.supports_think_flag = False
+                        continue
+                    if attempt < 2 and r.status_code == 404:
+                        try:
+                            fallback = await self.resolve_model()
+                            if fallback != self.model:
+                                log.warning("model %s missing (404); auto-switched to %s", self.model, fallback)
+                                self.model = active_model = fallback
+                                continue
+                        except Exception:
+                            pass
+                    if attempt < 2 and r.status_code in (429, 500, 502, 503, 504):
+                        await asyncio.sleep(_retry_after_s(r.headers, attempt))
                         continue
                     try:
                         import auto_runtime
@@ -507,7 +561,7 @@ class OllamaClient:
                         )
                     except Exception:
                         pass
-                    raise OllamaError(f"chat failed ({r.status_code}): {err[:300]}")
+                    raise OllamaError(_friendly_http_error(r.status_code, err))
                 data = r.json()
                 try:
                     import auto_runtime

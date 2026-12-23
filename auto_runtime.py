@@ -182,6 +182,74 @@ def has_disk_for_model(model_name: str, path: Path | None = None) -> tuple[bool,
     return free_gb >= required_gb, free_gb, required_gb
 
 
+def managed_models_dir() -> Path:
+    """Single predictable folder for all downloaded AI models.
+
+    Honors ``OLLAMA_MODELS`` if already set. Otherwise keeps existing models in
+    ``~/.ollama/models`` if non-empty (so nothing is orphaned/re-downloaded), or
+    uses ``%LOCALAPPDATA%\\BuddyAI\\models`` on fresh installs.
+    """
+    env_dir = os.environ.get("OLLAMA_MODELS")
+    if env_dir:
+        return Path(env_dir)
+    default_ollama = Path.home() / ".ollama" / "models"
+    if default_ollama.is_dir():
+        try:
+            if any(default_ollama.iterdir()):
+                return default_ollama
+        except OSError:
+            pass
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        return Path(local_app) / "BuddyAI" / "models"
+    return DATA_DIR / "models"
+
+
+def list_models_detailed(host: str = LLM.host, timeout: float = 3.0) -> list[dict[str, Any]]:
+    """Return installed Ollama models with name, size_gb, and whether it's an embedding model."""
+    try:
+        raw = list(_http_json(f"{host.rstrip('/')}/api/tags", timeout=timeout).get("models") or [])
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for m in raw:
+        name = str(m.get("name") or "")
+        if not name:
+            continue
+        size_b = int(m.get("size") or 0)
+        out.append({
+            "name": name,
+            "size_gb": round(size_b / (1024**3), 2),
+            "is_embed": _is_embed(name),
+            "models_dir": str(managed_models_dir()),
+        })
+    out.sort(key=lambda x: (x["is_embed"], x["size_gb"], x["name"]))
+    return out
+
+
+def delete_model(model_name: str, host: str = LLM.host, timeout: float = 15.0) -> tuple[bool, str]:
+    """Delete a downloaded model cleanly via Ollama's /api/delete endpoint."""
+    name = (model_name or "").strip()
+    if not name:
+        return False, "No model name provided."
+    _unload_model_sync(host, name, timeout=5.0)
+    req = urllib.request.Request(
+        f"{host.rstrip('/')}/api/delete",
+        data=json.dumps({"name": name}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="DELETE",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            ledger.record_heal("model_deleted", f"Deleted {name}", resolved=True)
+            return True, f"Deleted {name}."
+    except urllib.error.HTTPError as e:
+        err = e.read().decode("utf-8", "replace")
+        return False, f"Could not delete {name} (HTTP {e.code}): {err[:160]}"
+    except Exception as exc:
+        return False, f"Could not delete {name}: {exc}"
+
+
 def find_ollama_executable() -> str | None:
     exe = shutil.which("ollama")
     if exe:
@@ -585,7 +653,12 @@ def ensure_ollama_healthy(host: str = LLM.host, *, wait_s: float = 15.0) -> tupl
         return False, [msg]
 
     prof = build_runtime_profile()
-    env = {**os.environ, **prof.ollama_env()}
+    models_dir = managed_models_dir()
+    try:
+        models_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    env = {**os.environ, **prof.ollama_env(), "OLLAMA_MODELS": str(models_dir)}
     try:
         subprocess.Popen(
             [exe, "serve"],

@@ -1847,6 +1847,18 @@ class WorkspaceWindow(QWidget):
         self.composer.textChanged.connect(self._update_send_button)
         self.btn_mic = icon_button("mic", "Talk (push to talk)")
         self.btn_mic.clicked.connect(lambda: self.jarvis and self.jarvis.push_to_talk())
+        self.btn_think = QPushButton("Think")
+        self.btn_think.setCheckable(True)
+        self.btn_think.setToolTip("Use deeper reasoning (loads your larger thinking model when needed)")
+        self.btn_think.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_think.setFixedHeight(32)
+        self.btn_think.setStyleSheet(
+            "QPushButton { padding: 0 10px; border-radius: 16px; font-size: 9pt; "
+            "border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.05); color: rgba(245,245,245,0.8); }"
+            "QPushButton:checked { background: rgba(99,102,241,0.35); border-color: rgba(129,140,248,0.85); color: #FFFFFF; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.12); }"
+        )
+        self.btn_think.toggled.connect(self._toggle_think)
         self.btn_primary = CircleButton("voice", "Start voice chat")
         self.btn_primary.clicked.connect(self._primary_clicked)
         self.btn_stop = CircleButton("stop", "Stop")
@@ -1855,6 +1867,7 @@ class WorkspaceWindow(QWidget):
         bottom = Qt.AlignmentFlag.AlignBottom
         row.addWidget(self.btn_plus, 0, bottom)
         row.addWidget(self.composer, 1)
+        row.addWidget(self.btn_think, 0, bottom)
         row.addWidget(self.btn_mic, 0, bottom)
         row.addWidget(self.btn_primary, 0, bottom)
         row.addWidget(self.btn_stop, 0, bottom)
@@ -1936,6 +1949,7 @@ class WorkspaceWindow(QWidget):
         if key != self.current_key:
             self.attachments = []
         self.current_key = key
+        self._update_think_button()
         self._fill_chips()
         self._screen_timer.stop()
         self.pages.setCurrentWidget(self.chat_page)
@@ -2643,6 +2657,21 @@ class WorkspaceWindow(QWidget):
             self.cancel.add(self.current_key)
         elif self.current_key == JARVIS_KEY:
             self.jarvis and self.jarvis.stop()
+
+    def _toggle_think(self, on: bool) -> None:
+        key = self.current_key
+        if on:
+            self.deep.add(key)
+        else:
+            self.deep.discard(key)
+        self._update_think_button()
+
+    def _update_think_button(self) -> None:
+        if hasattr(self, "btn_think"):
+            on = self.current_key in self.deep
+            self.btn_think.blockSignals(True)
+            self.btn_think.setChecked(on)
+            self.btn_think.blockSignals(False)
 
     def _send(self) -> None:
         text = self.composer.toPlainText().strip()
@@ -3641,6 +3670,23 @@ class WorkspaceWindow(QWidget):
         heal_btn.clicked.connect(self._run_health_check_dialog)
         card_row(cv_r, "Self-healing & VRAM diagnostics", heal_btn, glyph="shield",
                  sub="Verifies Ollama, GPU offloading, disk/RAM headroom, and auto-fixes common issues.")
+        import auto_runtime
+        models_dir = auto_runtime.managed_models_dir()
+        self.tools_body.addWidget(group_label("Downloaded AI models"))
+        card_m, cv_m = make_card()
+        open_dir_btn = QPushButton("Open folder")
+        open_dir_btn.clicked.connect(lambda: os.startfile(str(models_dir)) if models_dir.exists() else None)
+        card_row(cv_m, "Model storage location", open_dir_btn, glyph="folder", sub=str(models_dir))
+        detailed = auto_runtime.list_models_detailed()
+        if not detailed:
+            card_row(cv_m, "No models downloaded yet", sub="Click Benchmark PC & recommend above to install the best model for your PC.")
+        for info in detailed:
+            mname = info["name"]
+            del_btn = QPushButton("Delete")
+            del_btn.clicked.connect(lambda _c=False, mn=mname: self._delete_model_clicked(mn))
+            kind = "memory embeddings" if info["is_embed"] else "chat / agent model"
+            card_row(cv_m, mname, del_btn, glyph="robot", sub=f"{info['size_gb']:.2f} GB · {kind}")
+        self.tools_body.addWidget(card_m)
         auto_sw = Switch(rcfg["auto_route"])
         auto_sw.toggled.connect(lambda on: pc_tools.set_routing_setting("auto_route", on))
         card_row(cv_r, "Auto-switch models by task", auto_sw, glyph="shuffle",
@@ -3709,6 +3755,15 @@ class WorkspaceWindow(QWidget):
                 rh.addWidget(rem)
                 card_row(cv2, s["name"], right, sub=sub, glyph="robot")
             self.tools_body.addWidget(card2)
+
+    def _delete_model_clicked(self, model_name: str) -> None:
+        import auto_runtime
+
+        ok, msg = auto_runtime.delete_model(model_name)
+        self._show_hint(msg)
+        if ok:
+            self.models = list_chat_models()
+            self._fill_tools()
 
     def _run_health_check_dialog(self) -> None:
         import auto_runtime

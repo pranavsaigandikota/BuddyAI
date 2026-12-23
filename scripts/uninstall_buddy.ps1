@@ -3,6 +3,7 @@
 param(
     [switch]$Silent,
     [switch]$RemoveUserData,
+    [switch]$RemoveModels,
     [switch]$KeepAppDir
 )
 $ErrorActionPreference = "Continue"
@@ -69,6 +70,17 @@ if ($shouldDeleteData) {
         Info "Removing saved user data..."
         Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+$modelsDir = if ($env:OLLAMA_MODELS) { $env:OLLAMA_MODELS } else { Join-Path $env:LOCALAPPDATA "BuddyAI\models" }
+$shouldDeleteModels = $RemoveModels.IsPresent
+if (-not $Silent -and -not $shouldDeleteModels -and (Test-Path -LiteralPath $modelsDir)) {
+    $ansM = Read-Host "Also delete downloaded Buddy AI models in $modelsDir? [y/N]"
+    if ($ansM -match '^(y|yes)$') { $shouldDeleteModels = $true }
+}
+if ($shouldDeleteModels -and (Test-Path -LiteralPath $modelsDir)) {
+    Info "Removing downloaded AI models..."
+    Remove-Item -LiteralPath $modelsDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if (-not $KeepAppDir -and -not $Silent) {

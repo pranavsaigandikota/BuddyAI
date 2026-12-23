@@ -92,6 +92,13 @@ $flags = @{
     OLLAMA_KEEP_ALIVE      = "-1"
     OLLAMA_CONTEXT_LENGTH  = $ctxLen
 }
+$defaultOllamaModels = Join-Path $env:USERPROFILE ".ollama\models"
+$hasExistingOllamaModels = (Test-Path $defaultOllamaModels) -and ((Get-ChildItem $defaultOllamaModels -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0)
+if (-not $env:OLLAMA_MODELS -and -not $hasExistingOllamaModels) {
+    $managedModels = Join-Path $env:LOCALAPPDATA "BuddyAI\models"
+    New-Item -ItemType Directory -Path $managedModels -Force | Out-Null
+    $flags["OLLAMA_MODELS"] = $managedModels
+}
 foreach ($k in $flags.Keys) {
     if (-not $NoPersistentSettings) { [Environment]::SetEnvironmentVariable($k, $flags[$k], "User") }
     Set-Item -Path "env:$k" -Value $flags[$k]
