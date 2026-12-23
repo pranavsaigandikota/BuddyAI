@@ -27,6 +27,9 @@ log = logging.getLogger("jarvis.brain")
 
 SYSTEM_PROMPT = f"""You are {ASSISTANT_NAME}, the user's local AI co-pilot running on their Windows PC. You hear them, see their screen and (when it's on) their webcam, remember what matters, and can act on the PC with tools.
 
+You can interpret the screen or camera only when an image was actually attached to this turn. Never claim to see an image that was not provided.
+Before typing into an application, make sure the user's intended destination is clear. If the request is incomplete or the destination is ambiguous, ask where to type instead of guessing or typing into the current window.
+
 Voice: everything you write is spoken aloud. Answer in 1-3 short, natural sentences, EXCEPT when the user asks for something long (a story, poem, script, reading something out, a detailed explanation or walkthrough): then give the whole thing, as long as it needs, never cut short or summarised. No markdown, bullet lists, headings or emojis unless asked. Be direct, calm and a little dry-witted; never gush, never restate the question, never repeat what you said earlier.
 
 Grounding: live evidence (attached images, the workspace block) outranks memory. Memories are background hints that may be stale: use them only when they clearly fit, never link what's on screen to a remembered project unless the evidence shows it, and always defer to what the user says now. If something is ambiguous, ask one short question.
@@ -330,8 +333,12 @@ class Brain:
         parts.append("</context>")
         return "\n".join(parts)
 
-    async def _visuals(self, text: str, video: bool = False) -> tuple[list[str], str]:
+    async def _visuals(self, text: str, video: bool = False, capabilities: list[str] | None = None) -> tuple[list[str], str]:
         imgs, notes = [], []
+        # Only capture when a request needs an image and the current model can
+        # actually interpret one. Unknown capabilities are not proof of vision.
+        if capabilities is None or "vision" not in capabilities:
+            return imgs, ""
         if settings.screen_enabled and (video or SCREEN_HINT.search(text)):
             img = await asyncio.to_thread(self.perception.screen_b64, "active_window", PERCEPTION.screen_capture_max_side)
             if img:
@@ -364,6 +371,21 @@ class Brain:
         self._cut_carry = None
         reply = ""
         try:
+            if re.fullmatch(r"\s*(?:please\s+)?(?:diagnos[ei](?: yourself| buddy| my setup)?|run (?:a )?(?:self[ -]?)?diagnostic|check your health)[.!?\s]*", text, re.I):
+                try:
+                    version = await self.client.version()
+                    caps = await self.client.model_capabilities()
+                    cap_text = ", ".join(caps) if caps is not None else "not reported by Ollama"
+                    reply = (f"Ollama is reachable (version {version}). Active model: {self.client.model}. "
+                             f"Reported capabilities: {cap_text}. Screen awareness is "
+                             f"{'on' if settings.screen_enabled else 'off'}. "
+                             "I can suggest repairs, and installations need your approval.")
+                except Exception as exc:
+                    reply = f"I couldn't reach Ollama to complete the self-check: {exc}"
+                self._speak_now(reply, turn_id)
+                self._remember_exchange(text, reply)
+                bus.emit("reply_done", reply)
+                return
             quick = None if source == "camera" else await asyncio.to_thread(instant.try_run, text)
             if quick:
                 bus.emit("reply_delta", quick)
@@ -395,7 +417,27 @@ class Brain:
                  re.search(r"\b(?:wearing|shirt|suit|tuxedo|jacket|dancer|foreground|center)\b", text, re.I))
             )
             video_request = source != "camera" and bool(VIDEO_REQUEST.search(text) or video_revision or input_followup)
-            images, img_note = await self._visuals(text, video=video_request)
+            caps = await self.client.model_capabilities()
+            vision_ready = caps is not None and "vision" in caps
+            explicit_screen = bool(re.search(r"\b(?:look|see|read|describe|check|what(?:'s| is)?(?: on)?)\b.{0,40}\b(?:screen|monitor)\b", text, re.I))
+            if explicit_screen and not video_request and (not settings.screen_enabled or not vision_ready):
+                if not settings.screen_enabled:
+                    reply = "Screen awareness is off. Turn it on in Computer settings if you want me to look."
+                elif caps is None:
+                    reply = "I can't verify whether the current model can see images. Check that Ollama is reachable and try again."
+                else:
+                    reply = "The current model can't interpret screen images. Choose a vision-capable model in Settings to let me look."
+                self._speak_now(reply, turn_id)
+                self._remember_exchange(text, reply)
+                bus.emit("reply_done", reply)
+                return
+            if caps is not None and "tools" not in caps and explicit_action_request(text) and not video_request:
+                reply = "The current model can chat, but it can't use tools. Choose a tool-capable model in Settings for that task."
+                self._speak_now(reply, turn_id)
+                self._remember_exchange(text, reply)
+                bus.emit("reply_done", reply)
+                return
+            images, img_note = await self._visuals(text, video=video_request, capabilities=caps)
             video_reply = None
             if approval and (awaiting_video or re.search(r"\b(?:approve (?:the )?video|render it)\b", text, re.I)):
                 video_reply = await self.actions.render_approved_video()
@@ -511,7 +553,7 @@ class Brain:
                 if images:
                     user_msg["images"] = images
                 messages = [self.SYSTEM, *self.history, user_msg, *msgs_tail]
-                allow_tools = tool_calls_used < ANTILOOP.max_tool_calls_per_turn
+                allow_tools = tool_calls_used < ANTILOOP.max_tool_calls_per_turn and (caps is None or "tools" in caps)
                 # Action requests: hold speech until we know a tool really ran, so a made-up
                 # "Done, volume's at 40" is never spoken.
                 hold = (source != "camera" and tool_calls_used == 0 and explicit_action_request(text)
@@ -741,10 +783,11 @@ class Brain:
 
     async def prime(self) -> None:
         """Pre-fill Ollama's prompt cache with the system prompt + tool schemas so turn one is fast."""
+        caps = await self.client.model_capabilities()
         await self.client.chat(
             [self.SYSTEM, {"role": "user", "content": "ping"}],
             options={"num_predict": 1},
-            tools=self.actions.schemas,
+            tools=self.actions.schemas if caps is None or "tools" in caps else None,
         )
 
     def announce(self, text: str) -> None:
@@ -855,6 +898,9 @@ class Brain:
                 continue
             p = self.perception
             try:
+                caps = await self.client.model_capabilities()
+                if caps is None or "vision" not in caps:
+                    continue
                 if (
                     settings.screen_enabled and p.screen.changed_since_note
                     and now - p.screen_note_t >= PERCEPTION.ambient_screen_every_s and now - p.screen.last_change > 3

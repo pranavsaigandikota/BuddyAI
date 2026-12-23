@@ -1151,6 +1151,8 @@ class WorkspaceWindow(QWidget):
         self.stream_chunk.connect(self._on_stream_chunk)
         self.stream_finished.connect(self._on_stream_finished)
         self.approval_requested.connect(self._ask_approval)
+        from safety_gate import gate
+        gate.set_install_approver(lambda action: self._approved(ASSISTANT_NAME, action, JARVIS_KEY) in {"once", "all"})
         self.busy_changed.connect(self._on_busy_changed)
         self.jarvis_event.connect(self._on_jarvis_event)
         self.ollama_state.connect(self._on_ollama_state)
@@ -2865,6 +2867,23 @@ class WorkspaceWindow(QWidget):
         if not use_cloud and not deep and not should_offload:
             model, eff_ctx, res_note = resource_monitor.monitor.effective_model(model)
         self.stream_started.emit(key, bot["id"], sender)
+        capabilities = None
+        if not use_cloud:
+            try:
+                capabilities = pc_tools._ollama("/api/show", {"model": model}).get("capabilities")
+            except Exception:
+                pass
+        if images and (not isinstance(capabilities, list) or "vision" not in capabilities):
+            msg = ("I can't verify this model supports images." if capabilities is None else
+                   "This model can't interpret images. Choose a vision-capable model in Settings.")
+            self.stream_finished.emit(key, bot["id"], sender, msg)
+            return msg
+        if isinstance(capabilities, list) and "tools" not in capabilities and bot.get("pc_access", True):
+            from actions_mcp import explicit_action_request
+            if explicit_action_request(last_user):
+                msg = "This model can chat, but it can't use tools. Choose a tool-capable model in Settings for that task."
+                self.stream_finished.emit(key, bot["id"], sender, msg)
+                return msg
         steps: list[str] = []
         if res_note:
             steps.append(res_note)
@@ -2875,7 +2894,7 @@ class WorkspaceWindow(QWidget):
             pc_tools.make_room_for_research(model)
         import hw_setup
         weak_pc = hw_setup.is_weak_pc()
-        use_tools = bot.get("pc_access", True)
+        use_tools = bot.get("pc_access", True) and (not isinstance(capabilities, list) or "tools" in capabilities)
         parts = [system.strip()]
         if use_tools:
             parts.append(pc_tools.TOOLS_PROMPT.format(home=Path.home(), workspace=pc_tools.DEFAULT_WORK_DIR))
@@ -2891,7 +2910,7 @@ class WorkspaceWindow(QWidget):
         msgs = [{"role": "system", "content": "\n\n".join(p for p in parts if p)}]
         for i, m in enumerate(history):
             entry = dict(m)
-            if images and not weak_pc and i == len(history) - 1 and m["role"] == "user":
+            if images and i == len(history) - 1 and m["role"] == "user":
                 entry["images"] = images
             msgs.append(entry)
         budget = 40 if deep else 10
@@ -2992,7 +3011,8 @@ class WorkspaceWindow(QWidget):
                             nonlocal approve_all
                             if key in self.cancel:
                                 return False
-                            if approve_all:
+                            from safety_gate import requests_installation
+                            if approve_all and not requests_installation(name, args):
                                 return True
                             decision = self._approved(bot.get("name", "Buddy"), action, key)
                             approve_all = decision == "all"

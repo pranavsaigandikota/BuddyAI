@@ -51,6 +51,20 @@ _ENROLL_VOICE = re.compile(
 )
 
 
+def filter_speaker_segments(segments, audio: np.ndarray, gate):
+    """Filter separable long segments after enrollment; overlapping voices may remain."""
+    if not gate.ready or len(segments) < 2:
+        return segments
+    kept = []
+    for segment in segments:
+        start = max(0, int(segment.start * AUDIO.sample_rate))
+        end = min(audio.size, int(segment.end * AUDIO.sample_rate))
+        # Tiny segments do not contain enough speaker information to compare reliably.
+        if end - start < int(1.0 * AUDIO.sample_rate) or gate.matches(audio[start:end]):
+            kept.append(segment)
+    return kept
+
+
 # ============================================================================ text-to-speech
 def clean_for_speech(text: str) -> str:
     text = re.sub(r"```.*?```", " I've put the code in the panel. ", text, flags=re.S)
@@ -460,10 +474,12 @@ class Listener(threading.Thread):
         if AUDIO.stt_device == "cuda" and hw_setup.gpu_voice_ok():
             try:
                 self.stt = self._whisper(AUDIO.stt_model, device="cuda", compute_type=AUDIO.stt_compute_type)
+                log.info("Speech recognition model: %s (GPU)", AUDIO.stt_model)
             except Exception as e:
                 log.warning("Whisper on GPU failed (%s); using the CPU model", e)
         if self.stt is None:
             self.stt = self._whisper(AUDIO.stt_cpu_model, device="cpu", compute_type="int8")
+            log.info("Speech recognition model: %s (CPU)", AUDIO.stt_cpu_model)
         list(self.stt.transcribe(np.zeros(16000, np.float32), language=AUDIO.stt_language, beam_size=1)[0])
         log.info("Whisper ready in %.1fs", time.perf_counter() - t0)
 
@@ -755,6 +771,17 @@ class Listener(threading.Thread):
                 accept, why = False, "speaker verification unavailable"
             if not accept:
                 log.info("voice filter dropped clip (%s)", why)
+                self._reject_until = time.time() + AUDIO.reject_cooldown_s
+                if state.status == Status.TRANSCRIBING:
+                    state.set_status(Status.IDLE)
+                continue
+            try:
+                segs = filter_speaker_segments(segs, audio, gate)
+                raw = " ".join(s.text.strip() for s in segs).strip()
+            except Exception:
+                log.exception("segment speaker verification failed")
+                raw = ""
+            if not raw or (needs_wake and not prefix.match(raw)):
                 self._reject_until = time.time() + AUDIO.reject_cooldown_s
                 if state.status == Status.TRANSCRIBING:
                     state.set_status(Status.IDLE)

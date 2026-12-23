@@ -193,6 +193,18 @@ class OllamaClient:
     async def list_model_names(self) -> list[str]:
         return [m["name"] for m in await self.list_models() if m.get("name")]
 
+    async def model_capabilities(self, model: str | None = None) -> list[str] | None:
+        """Return the model's reported capabilities, or None if they cannot be verified."""
+        try:
+            response = await self._client.post("/api/show", json={"model": model or self.model})
+            if response.status_code != 200:
+                return None
+            data = response.json()
+            caps = data.get("capabilities") if isinstance(data, dict) else None
+            return caps if isinstance(caps, list) else None
+        except (httpx.HTTPError, ValueError, TypeError):
+            return None
+
     async def resolve_model(self) -> str:
         """Pick the saved chat model, else universal default, else smallest compatible installed model."""
         raw_models = await self.list_models()
@@ -212,26 +224,36 @@ class OllamaClient:
             if cand and cand not in preferred:
                 preferred.append(cand)
 
+        candidates = []
         for cand in preferred:
             bare = cand.removesuffix(":latest")
             if cand in names:
-                self.model = cand if cand in installed else f"{bare}:latest" if f"{bare}:latest" in installed else cand
-                return self.model
-            if bare in names:
-                self.model = bare if bare in installed else f"{bare}:latest"
-                return self.model
+                resolved = cand if cand in installed else f"{bare}:latest" if f"{bare}:latest" in installed else cand
+            elif bare in names:
+                resolved = bare if bare in installed else f"{bare}:latest"
+            else:
+                continue
+            if resolved not in candidates:
+                candidates.append(resolved)
 
-        # Last resort: pick the smallest non-embedding model currently installed so Buddy still boots.
+        # Prefer models that can actually execute Buddy's tool calls. Ollama's
+        # capabilities endpoint is optional on older servers; unknown is not a rejection.
         chat_entries = [m for m in raw_models if m.get("name") and not _is_embed_model(m["name"])]
-        if chat_entries:
-            chat_entries.sort(key=lambda m: int(m.get("size") or 0))
-            self.model = chat_entries[0]["name"]
-            log.warning(
-                "Configured model (%s) is not installed; using smallest installed model %s. "
-                "Open Settings -> Detect PC & recommend to install a better fit.",
-                preferred[0] if preferred else LLM.model,
-                self.model,
-            )
+        chat_entries.sort(key=lambda m: int(m.get("size") or 0))
+        candidates.extend(m["name"] for m in chat_entries if m["name"] not in candidates)
+        unsupported = []
+        for cand in candidates:
+            capabilities = await self.model_capabilities(cand)
+            if isinstance(capabilities, list) and "tools" not in capabilities:
+                unsupported.append(cand)
+                continue
+            self.model = cand
+            if unsupported:
+                log.warning("Skipped models without tool support (%s); using %s", ", ".join(unsupported), cand)
+            return self.model
+        if unsupported:
+            self.model = unsupported[0]
+            log.warning("No installed model reported tool support; %s can still be used for chat", self.model)
             return self.model
 
         raise OllamaError(

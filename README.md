@@ -2,7 +2,7 @@
 
 **BuddyAI is a free, open-source AI assistant for Windows.** Ask it to explain what’s on your screen, research a question, organize notes for studying, or help with files. Talk to it or type. Everyday AI features can run on your PC with Ollama and require no BuddyAI subscription. Optional online providers may require an account or charge for usage.
 
-[Get started](#run-locally) · [What it does](#what-it-does) · [Privacy and control](#privacy-and-control) · [Architecture](#architecture) · [Performance](#performance) · [Validation](#validation)
+[Download Windows setup](https://github.com/pranavsaigandikota/BuddyAI/releases/latest/download/BuddySetup.exe) · [Get started](#run-locally) · [What it does](#what-it-does) · [Privacy and control](#privacy-and-control) · [Architecture](#architecture) · [Performance](#performance) · [Validation](#validation)
 
 ## Try it with a real task
 

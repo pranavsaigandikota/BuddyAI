@@ -14,25 +14,16 @@ $LauncherSrc = Join-Path $Root "installer\BuddyLauncher.cs"
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Path $Stage -Force | Out-Null
 
-# 1. Refresh multi-size icon if Python + Pillow are available
-$venvPy = Join-Path $Root ".venv\Scripts\python.exe"
-if ((Test-Path $venvPy) -and (Test-Path $Icon)) {
-    & $venvPy -c "from PIL import Image; im=Image.open(r'$Icon').convert('RGBA'); im.save(r'$Icon', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])" 2>$null
-}
-
-# 2. Copy clean app files
-$excludeDirs = @(".venv", ".git", "__pycache__", "data", "logs", "dist", "node_modules", ".pytest_cache")
-$excludeFiles = @("*.pyc", "*.pyo", "*.log", ".env")
-
-Get-ChildItem -Path $Root -Force | Where-Object {
-    $excludeDirs -notcontains $_.Name
-} | ForEach-Object {
-    $dest = Join-Path $Stage $_.Name
-    if ($_.PSIsContainer) {
-        robocopy $_.FullName $dest /E /XD $excludeDirs /XF $excludeFiles /NFL /NDL /NJH /NJS /NC /NS | Out-Null
-    } else {
-        Copy-Item $_.FullName $dest -Force
-    }
+# Stage only tracked project files. A broad directory copy can accidentally
+# publish ignored voice recordings, browser profiles, secrets, or local data.
+$trackedFiles = & git -C $Root ls-files
+if ($LASTEXITCODE -ne 0 -or -not $trackedFiles) { throw "Build requires a Git checkout with tracked files." }
+foreach ($relative in $trackedFiles) {
+    $source = Join-Path $Root $relative
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Tracked file missing: $relative" }
+    $dest = Join-Path $Stage $relative
+    New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+    Copy-Item -LiteralPath $source -Destination $dest -Force
 }
 
 # 3. Compile branded BuddyAI.exe launcher with embedded logo using built-in .NET csc.exe
@@ -45,7 +36,6 @@ if ($csc -and (Test-Path $LauncherSrc)) {
     $cscArgs += $LauncherSrc
     & $csc @cscArgs
     if ($LASTEXITCODE -ne 0) { throw "Failed to compile BuddyAI.exe (exit code $LASTEXITCODE)" }
-    Copy-Item $exeOut (Join-Path $Root "BuddyAI.exe") -Force
     Write-Host "Built branded launcher: $exeOut" -ForegroundColor Green
 } else {
     Write-Host "Warning: csc.exe not found; skipping BuddyAI.exe compilation." -ForegroundColor Yellow
@@ -64,6 +54,9 @@ if (-not $iscc -and (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
 }
 if (-not $iscc -and (Test-Path "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
     $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+}
+if (-not $iscc -and (Test-Path "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")) {
+    $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
 }
 if ($iscc) {
     & $iscc (Join-Path $Root "installer\BuddySetup.iss")

@@ -168,6 +168,17 @@ def classify_risk(tool_name: str, args: dict[str, Any] | None = None) -> RiskTie
     return RiskTier.EXEC
 
 
+def requests_installation(tool_name: str, args: dict[str, Any] | None = None) -> bool:
+    """Identify direct install requests; indirect GUI workflows need their own guard."""
+    args = args or {}
+    if tool_name == "openjutsu" and str(args.get("action", "")).lower() in {"ensure", "start"}:
+        return True  # these paths can install missing dependencies
+    if tool_name not in {"run_powershell", "pc_automation", "computer_task"}:
+        return False
+    text = " ".join(str(args.get(k, "")) for k in ("command", "target", "goal", "args"))
+    return bool(re.search(r"\b(?:install|reinstall|uninstall|winget\s+(?:install|upgrade)|pip\s+install|npm\s+(?:install|ci)|choco\s+install)\b", text, re.I))
+
+
 def canonical_args_hash(tool_name: str, args: dict[str, Any] | None) -> str:
     payload = json.dumps({"tool": tool_name, "args": args or {}}, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -493,10 +504,14 @@ class SafetyGate:
         self._lock = threading.Lock()
         self._pending: dict[str, PendingApproval] = {}
         self._approver: Callable[[PendingApproval], bool] | None = None
+        self._install_approver: Callable[[str], bool] | None = None
         self._async_notifier: Callable[[PendingApproval], None] | None = None
 
     def set_approver(self, fn: Callable[[PendingApproval], bool] | None) -> None:
         self._approver = fn
+
+    def set_install_approver(self, fn: Callable[[str], bool] | None) -> None:
+        self._install_approver = fn
 
     def set_async_notifier(self, fn: Callable[[PendingApproval], None] | None) -> None:
         self._async_notifier = fn
@@ -578,6 +593,10 @@ class SafetyGate:
             return False, reason, "camel_blocked"
 
         summary = f"Run {tool_name} ({tier.value}) with {json.dumps(args, ensure_ascii=False, default=str)[:240]}"
+        if requests_installation(tool_name, args) and approve_cb is None:
+            if self._install_approver is None or not self._install_approver(summary):
+                return False, "Installation withheld. Approve the specific installation in the Buddy window.", "install_denied"
+            return True, "", f"{source}_install_prompt"
         if tier == RiskTier.REMOTE_CRITICAL and approve_cb is None and self._approver is None:
             return False, "Action withheld. Critical actions require explicit approval.", "no_approver"
         approved_by = "auto_user_intent"
