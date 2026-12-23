@@ -1,4 +1,4 @@
-# JARVIS - local multimodal desktop co-pilot (Windows, Python 3.11, CUDA 12.4)
+# Buddy - local multimodal desktop co-pilot (Windows, Python 3.11, CUDA 12.4)
 # Install:  uv pip install -r requirements.txt --native-tls --index-strategy unsafe-best-match
 # (or)      pip install -r requirements.txt
 --extra-index-url https://download.pytorch.org/whl/cu124
@@ -53,7 +53,7 @@ numpy>=1.26,<2.3
 # HUD
 PyQt6>=6.7
 
-# Phone ↔ JARVIS chat over Tailscale (bound to tailnet IP; see docs/PHONE_CHAT.md)
+# Phone ↔ Buddy chat over Tailscale (bound to tailnet IP; see docs/PHONE_CHAT.md)
 fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9   # phone image/file uploads

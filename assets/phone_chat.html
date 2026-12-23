@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="theme-color" content="#0b1220" />
-  <title>JARVIS</title>
+  <title>Buddy</title>
   <style>
     :root {
       --bg: #0b1220;
@@ -72,12 +72,12 @@
 </head>
 <body>
   <header>
-    <h1>JARVIS</h1>
+    <h1>Buddy</h1>
     <span id="status">offline</span>
   </header>
 
   <section id="login">
-    <p>Text JARVIS over your Tailscale network. Enter the shared token from the PC
+    <p>Text Buddy over your Tailscale network. Enter the shared token from the PC
       (<code>data/phone_chat_auth.json</code> or tray → Phone chat URL).</p>
     <input id="token" type="password" placeholder="Shared token" autocomplete="current-password" />
     <div class="row">
@@ -92,7 +92,7 @@
     <div id="composer">
       <button class="ghost" id="attach" title="Attach image" type="button">🖼</button>
       <input id="file" type="file" accept="image/*" hidden />
-      <textarea id="text" rows="1" placeholder="Message JARVIS…"></textarea>
+      <textarea id="text" rows="1" placeholder="Message Buddy…"></textarea>
       <button id="send" type="button">Send</button>
     </div>
   </section>

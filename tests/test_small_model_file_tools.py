@@ -72,3 +72,61 @@ def test_existing_paths_are_recognised_in_a_sentence(tmp_path):
     assert pc_tools.names_existing_path(f"In the folder {tmp_path}, move every file.")
     assert not pc_tools.names_existing_path("Write a story about C:\\nowhere\\at-all.txt")
     assert not pc_tools.names_existing_path("What is a port?")
+
+
+def test_set_value_changes_one_setting_and_keeps_the_formatting(tmp_path):
+    j = tmp_path / "s.json"
+    j.write_text('{\n    "minutes": 5, "name": "x",\n    "backup": {"keep": 5}\n}\n', encoding="utf-8")
+    pc_tools.run("set_value", {"path": str(j), "key": "backup.keep", "value": "9"}, **YES)
+    pc_tools.run("set_value", {"path": str(j), "key": "minutes", "value": 30}, **YES)
+    pc_tools.run("set_value", {"path": str(j), "key": "name", "value": "12"}, **YES)
+    assert j.read_text(encoding="utf-8") == '{\n    "minutes": 30, "name": "12",\n    "backup": {"keep": 9}\n}\n'
+    assert "minutes" in pc_tools.run("set_value", {"path": str(j), "key": "nope", "value": "1"}, **YES)
+    i = tmp_path / "a.ini"
+    i.write_text('[server]\nport = 41 # main\nhost="a"\n', encoding="utf-8")
+    pc_tools.run("set_value", {"path": str(i), "key": "port", "value": "42"}, **YES)
+    pc_tools.run("set_value", {"path": str(i), "key": "host", "value": "b"}, **YES)
+    assert i.read_text(encoding="utf-8") == '[server]\nport = 42 # main\nhost="b"\n'
+    i.write_text("[a]\nport = 1\n[b]\nport = 2\n", encoding="utf-8")
+    assert "Found 2" in pc_tools.run("set_value", {"path": str(i), "key": "port", "value": "3"}, **YES) and "= 3" not in i.read_text()
+
+
+def test_set_value_needs_approval():
+    assert pc_tools.needs_approval("set_value", {"path": "a.json", "key": "x", "value": "1"})
+    assert "withheld" in pc_tools.run("set_value", {"path": "a.json", "key": "x", "value": "1"})
+
+
+def test_an_edit_may_not_break_json(tmp_path):
+    f = tmp_path / "s.json"
+    f.write_text('{"minutes": 5}', encoding="utf-8")
+    out = pc_tools.run("edit_file", {"path": str(f), "old_text": '"minutes"', "new_text": "31"}, **YES)
+    assert "nothing was changed" in out and f.read_text(encoding="utf-8") == '{"minutes": 5}'
+
+
+def test_replacing_in_a_folder_lists_the_files_first_and_skips_the_rest(tmp_path):
+    _files(tmp_path, "one.txt", "sub/two.txt", "three.md")
+    for n in ("one.txt", "sub/two.txt", "three.md"):
+        (tmp_path / n).write_text("Ann and Ann", encoding="utf-8")
+    (tmp_path / "raw.txt").write_bytes(b"Ann \xff\xfe")
+    asked = []
+    pc_tools.run("edit_file", {"path": str(tmp_path / "*.txt"), "old_text": "Ann", "new_text": "Bo"},
+                 approve=lambda a: asked.append(a) or True, user_text="rename Ann")
+    assert (tmp_path / "sub/two.txt").read_text() == "Bo and Bo" and (tmp_path / "three.md").read_text() == "Ann and Ann"
+    assert (tmp_path / "raw.txt").read_bytes() == b"Ann \xff\xfe" and "in 2 files" in asked[0] and "two.txt" in asked[0]
+
+
+def test_search_accepts_patterns_loose_words_and_single_files(tmp_path):
+    (tmp_path / "n.txt").write_text("Mail bo@example.com\nThe alarm code for the warehouse is 77.\n", encoding="utf-8")
+    find = lambda q, where=tmp_path: pc_tools.run("search_text", {"query": q, "folder": str(where)})  # noqa: E731
+    assert "bo@example.com" in find(r"[\w.]+@[\w.]+") and "77" in find("warehouse alarm code") and "77" in find("alarm", tmp_path / "n.txt")
+    assert "No matches" in find("(unclosed") and "No matches" in find(r"(\w+\s?)*!")
+    assert "is 77" in pc_tools.run("find_files", {"name": "warehouse alarm code", "folder": str(tmp_path)})
+    assert "n.txt" in pc_tools.run("find_files", {"name": r"\.txt$", "folder": str(tmp_path)})
+
+
+def test_tool_calls_written_as_text():
+    call = '{"name": "read_file", "arguments": {"path": "a"}}'
+    for text in (call, f"```json\n{call}\n```", f"<tool_call>{call}</tool_call>"):
+        assert pc_tools.calls_in_text(text, {"read_file"})[0]["function"]["name"] == "read_file"
+    for text in (f"Try this: {call}", call, '{"a": 1}', "{broken \"arguments\"", ""):
+        assert pc_tools.calls_in_text(text, {"list_folder"}) == []

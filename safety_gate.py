@@ -132,7 +132,7 @@ class CaMeLGuard:
 
         # Check if any string argument carries an obvious injected instruction payload
         # when user_text itself didn't explicitly request that target.
-        if tool_name in ("delete_path", "run_powershell", "move_path", "write_file", "edit_file"):
+        if tool_name in ("delete_path", "run_powershell", "move_path", "write_file", "edit_file", "set_value"):
             cmd_or_path = str(args.get("command") or args.get("path") or args.get("source") or "")
             for pat in INJECTION_PATTERNS:
                 if pat.search(cmd_or_path) and not pat.search(user_text or ""):
@@ -163,7 +163,7 @@ def classify_risk(tool_name: str, args: dict[str, Any] | None = None) -> RiskTie
         return RiskTier.BROWSER_SENSITIVE
     if tool_name.startswith("mcp__"):
         return RiskTier.EXEC
-    if tool_name in ("write_file", "edit_file", "move_path"):
+    if tool_name in ("write_file", "edit_file", "set_value", "move_path"):
         return RiskTier.WRITE
     return RiskTier.EXEC
 
@@ -473,6 +473,8 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: str) -> tup
                 return False, f"post-check failed: {p} does not exist after write_file"
         elif tool_name == "edit_file" and args.get("path") and args.get("new_text"):
             p = Path(args["path"])
+            if p.is_dir() or "*" in p.name or "?" in p.name:
+                return "verified update" in low and "withheld" not in low, "checked file by file"
             if not p.exists() or args["new_text"] not in p.read_text(encoding="utf-8", errors="ignore"):
                 return False, f"post-check failed: new_text not found in {p}"
         elif tool_name == "delete_path" and args.get("path"):
@@ -506,7 +508,7 @@ class PendingApproval:
 
 
 class SafetyGate:
-    """Single approval gate for every tool call across JARVIS, pc_tools, MCP, desktop, and remote."""
+    """Single approval gate for every tool call across Buddy, pc_tools, MCP, desktop, and remote."""
 
     def __init__(self, db_path: Path | None = None, undo_dir: Path | None = None) -> None:
         self.store = ReceiptStore(db_path)

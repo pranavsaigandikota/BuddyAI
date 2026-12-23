@@ -19,7 +19,7 @@ You can start with text chat on the CPU. Add voice, vision, and other modules as
 | If you want… | Start here |
 | --- | --- |
 | Fast responses on an older PC | Try **Qwen2.5 0.5B**, about a 0.4 GB download, for chat. With 8 GB of system RAM, Buddy suggests **Qwen2.5 1.5B**, about 1 GB. Both often fail at file tasks, so check their work. **Qwen2.5 3B** does better but is slower without a GPU. |
-| A slow PC and a faster one at home | Run Ollama on the faster PC and set `JARVIS_OLLAMA_HOST=http://<its address>:11434` on the slow one. Ollama has no password, so do this only on a network you trust. |
+| A slow PC and a faster one at home | Run Ollama on the faster PC and set `BUDDY_OLLAMA_HOST=http://<its address>:11434` on the slow one. Ollama has no password, so do this only on a network you trust. |
 | Voice without a dedicated GPU | Install the **Voice** module. Buddy can use **Whisper base.en** for English transcription on the CPU and **Piper** for spoken replies. In voice chat, speaking can interrupt Buddy. Headphones can help if it hears its own playback. |
 | A lighter workload | Leave **Think** off for everyday questions and install only the modules you use. The sidebar shows memory use and has **Pause**. Buddy can reduce its workload under resource pressure. |
 | Screen help or desktop control | Screen images need a vision-capable model. Desktop cursor work also needs compatible tools and is more demanding than chat. Use **Computer → Senses** to turn off screen awareness if you mainly want chat. |
@@ -48,6 +48,14 @@ We gave local models 12 kinds of everyday file task, such as renaming files or f
 Small models still make mistakes, so read each approval before you accept it. These runs used one fast desktop PC, so expect slower times on an older one. Adding more agents did not help, so Buddy uses one.
 
 [Method, raw results and how to run it on your PC](benchmarks/README.md)
+
+## Bigger models without a graphics card
+
+Buddy can test the models you have on real file tasks and pick the best one for your PC. If the model engine stops because the graphics card is full, Buddy moves the model to the processor and tries again.
+
+On our fast desktop with the graphics card unused, **gpt-oss 20B** passed 11 of 16 tasks it had not been tuned on, at about 19 seconds each. It needs about 13 GB of free memory, so it will not fit on an 8 GB PC. We have not tested a real low-end PC yet.
+
+[How self-fitting works, and all results](docs/SELF_FITTING.md)
 
 ## What it does
 

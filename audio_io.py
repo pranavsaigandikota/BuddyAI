@@ -6,7 +6,7 @@ Input:  mic (16 kHz, 32 ms frames) -> wake detect (phrase/STT on AUDIO.wake_word
 Output: sentence queue -> F5-TTS zero-shot clone (reference cached on GPU once)
         -> callback-driven playback that can be cut instantly (barge-in / Stop button).
 
-Barge-in without an echo canceller: while JARVIS talks we learn how loud its own
+Barge-in without an echo canceller: while Buddy talks we learn how loud its own
 voice is in the mic (echo coupling) and only treat speech as an interruption when the
 mic is clearly louder than that echo *and* VAD is confident for ~260 ms. Saying the
 wake word always interrupts (phrase mode: short VAD clip + STT while speaking).
@@ -611,7 +611,7 @@ class Listener(threading.Thread):
             rms = float(np.sqrt(np.mean(frame**2)))
             self.level = 0.8 * self.level + 0.2 * rms
             prob = float(self.vad(self.torch.from_numpy(frame), AUDIO.sample_rate).item())
-            # Half-duplex: while JARVIS is generating/speaking (and briefly after) the mic is not
+            # Half-duplex: while Buddy is generating/speaking (and briefly after) the mic is not
             # treated as user speech, so its own voice can never become a command.
             talking = self.speaker.busy
             deaf = talking or (now - self.speaker.last_audio_end) < AUDIO.post_speech_deaf_s
@@ -855,7 +855,7 @@ class Listener(threading.Thread):
             self.on_utterance(text)
 
     def _is_self_echo(self, heard: str) -> bool:
-        """True if the transcript is (mostly) something JARVIS itself just said."""
+        """True if the transcript is (mostly) something Buddy itself just said."""
         norm = lambda s: re.sub(r"[^a-z0-9 ]+", "", s.lower()).strip()
         h = norm(heard)
         if len(h) < 4:

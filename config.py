@@ -1,4 +1,4 @@
-"""Central configuration for JARVIS.
+"""Central configuration for Buddy.
 
 Everything tunable lives here. Values can be overridden with environment
 variables prefixed ``JARVIS_`` (e.g. ``JARVIS_LLM_MODEL=gemma3:12b-it-qat``).
@@ -22,7 +22,7 @@ for _d in (DATA_DIR, LOG_DIR):
 
 
 def _env(name: str, default):
-    raw = os.environ.get(f"JARVIS_{name}")
+    raw = os.environ.get(f"BUDDY_{name}") or os.environ.get(f"JARVIS_{name}")      # the second is the older spelling
     if raw is None:
         return default
     if isinstance(default, bool):
@@ -91,7 +91,7 @@ class PerceptionConfig:
     camera_jpeg_quality: int = 80
     camera_motion_threshold: float = 12.0     # mean abs diff (0-255) on 64x48 gray
     camera_away_after_s: float = 25.0
-    # Gestures: wave at the camera -> JARVIS checks in; coming back after a long break -> short greeting
+    # Gestures: wave at the camera -> Buddy checks in; coming back after a long break -> short greeting
     wave_enabled: bool = _env("WAVE", True)
     wave_cooldown_s: float = 20.0
     wave_confirm_with_vlm: bool = True        # one tiny yes/no VLM check to avoid false triggers
@@ -115,10 +115,10 @@ class AudioConfig:
     frame_samples: int = 512                  # 32 ms, Silero VAD native frame
     input_device: int | None = None if os.environ.get("JARVIS_MIC") is None else int(os.environ["JARVIS_MIC"])
     output_device: int | None = None if os.environ.get("JARVIS_SPEAKER") is None else int(os.environ["JARVIS_SPEAKER"])
-    # Wake word: say this phrase (e.g. "hey jarvis") to listen. Default detection is
+    # Wake word: say this phrase (e.g. "hey buddy") to listen. Default detection is
     # STT/phrase matching (wake_model="phrase"). Set wake_model to an openWakeWord
-    # id or .onnx path (e.g. "hey_jarvis") only if you have a matching trained model.
-    wake_word: str = _env("WAKE_WORD", "hey jarvis")
+    # id or .onnx path (e.g. "hey_buddy") only if you have a matching trained model.
+    wake_word: str = _env("WAKE_WORD", "hey buddy")
     wake_model: str = _env("WAKE_MODEL", "phrase")
     wake_threshold: float = 0.7
     follow_up_window_s: float = 0.0           # require the wake phrase again after a reply
@@ -135,15 +135,15 @@ class AudioConfig:
     max_wake_utterance_s: float = 60.0         # preserve the full request after the wake word
     no_speech_timeout_s: float = 5.0
     reject_cooldown_s: float = 0.3            # after ignoring a clip, don't re-trigger on same noise
-    # Barge-in while JARVIS talks (no echo canceller: be stricter than normal VAD)
+    # Barge-in while Buddy talks (no echo canceller: be stricter than normal VAD)
     barge_in_vad: float = 0.9
     barge_in_ms: int = 320
     barge_in_echo_ratio: float = 2.5          # mic RMS must exceed learned echo level * ratio
-    # Off by default: on speakers the mic hears JARVIS itself. Turn on (JARVIS_BARGE_IN_VOICE=1) with a headset.
+    # Off by default: on speakers the mic hears Buddy itself. Turn on (JARVIS_BARGE_IN_VOICE=1) with a headset.
     barge_in_by_voice: bool = _env("BARGE_IN_VOICE", False)
     wake_threshold_while_speaking: float = 0.8
     post_speech_deaf_s: float = 0.6           # let room echo die out before listening again
-    self_echo_similarity: float = 0.6         # drop transcripts that match what JARVIS just said
+    self_echo_similarity: float = 0.6         # drop transcripts that match what Buddy just said
     # Targeted voice filter (cocktail-party): lock onto the person who says the wake word.
     voice_enroll_samples: int = 3
     voice_match_min: float = 0.75             # cosine vs enrolled speaker embedding
@@ -199,7 +199,7 @@ class MemoryConfig:
 @dataclass(frozen=True)
 class ActionsConfig:
     shell_timeout_s: float = 25.0
-    # Files JARVIS may write to (reads are allowed anywhere the user can read).
+    # Files Buddy may write to (reads are allowed anywhere the user can read).
     write_roots: tuple[Path, ...] = (
         Path.home() / "Documents", Path.home() / "Desktop", Path.home() / "Downloads",
         Path.home() / "source", Path.home() / "projects", Path.home() / "dev",
@@ -225,7 +225,7 @@ class AgentConfig:
 
 @dataclass(frozen=True)
 class PhoneChatConfig:
-    """Phone ↔ JARVIS text channel over Tailscale (see docs/PHONE_CHAT.md)."""
+    """Phone ↔ Buddy text channel over Tailscale (see docs/PHONE_CHAT.md)."""
     enabled: bool = _env("PHONE_CHAT", True)
     # Empty host = auto-bind Tailscale IPv4 only. Set to 127.0.0.1 for local dry-run.
     host: str = _env("PHONE_CHAT_HOST", "")
@@ -247,4 +247,10 @@ MEMORY = MemoryConfig()
 ACTIONS = ActionsConfig()
 PHONE = PhoneChatConfig()
 
-ASSISTANT_NAME = "JARVIS"
+ASSISTANT_NAME = "Buddy"
+
+
+def documents_dir() -> Path:
+    """Where Buddy saves reports, drafts and films. A folder made under the old name stays in use, so no file goes missing."""
+    old, new = Path.home() / "Documents" / "JARVIS", Path.home() / "Documents" / "Buddy"
+    return old if old.is_dir() and not new.is_dir() else new

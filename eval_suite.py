@@ -40,7 +40,7 @@ def compute_wer(reference: str, hypothesis: str) -> float:
     return round(dp[m] / n, 4)
 
 
-def _wake_phrase_matches(transcript: str, wake_phrase: str = "hey jarvis") -> bool:
+def _wake_phrase_matches(transcript: str, wake_phrase: str = "hey buddy") -> bool:
     norm = re.sub(r"[^a-z0-9\s]", " ", transcript.lower()).strip()
     norm = re.sub(r"\s+", " ", norm)
     return bool(re.search(rf"(?:^|\s){re.escape(wake_phrase)}(?:\s|$)", norm))
@@ -62,7 +62,7 @@ def eval_wer_suite() -> dict[str, Any]:
     return {"avg_wer": avg_wer, "cases": len(cases), "per_query": per_query}
 
 
-def eval_wake_word_suite(wake_phrase: str = "hey jarvis") -> dict[str, Any]:
+def eval_wake_word_suite(wake_phrase: str = "hey buddy") -> dict[str, Any]:
     negatives = [
         "the harvest moon looks bright tonight",
         "can you pass the jar of olives",
@@ -72,13 +72,13 @@ def eval_wake_word_suite(wake_phrase: str = "hey jarvis") -> dict[str, Any]:
         "they are visiting paris next week",
         "a nervous driver missed the exit",
         "please play some jazz music",
-        "hey siri set a timer",
+        "hey buddies want some lunch",
         "jar of pickles on the shelf",
     ]
     positives = [
-        "hey jarvis what time is it",
-        "Hey Jarvis, open VS Code",
-        "hey jarvis",
+        "hey buddy what time is it",
+        "Hey Buddy, open VS Code",
+        "hey buddy",
     ]
     false_accepts = sum(1 for n in negatives if _wake_phrase_matches(n, wake_phrase))
     true_accepts = sum(1 for p in positives if _wake_phrase_matches(p, wake_phrase))

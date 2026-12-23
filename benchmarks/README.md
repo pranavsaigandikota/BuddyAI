@@ -14,7 +14,13 @@ ollama pull qwen2.5:3b
 
 The first run takes about a minute on a GPU. The second leaves the GPU out and uses four CPU threads. It adds a small `buddy-cpu4-...` model entry to Ollama, which you can remove with `ollama rm`. Add `--out result.json` to save every answer and tool call.
 
-## Results
+## Two versions of the tasks
+
+The code now contains **version 2**: 20 kinds of task. The 12 from version 1 are all for practice ("train"), because we have studied them. Eight new ones ("heldout") decide whether something really improved. Scores from the two versions cannot be compared.
+
+[Self-fitting](../docs/SELF_FITTING.md#what-we-found) uses version 2. Everything below was measured with version 1.
+
+## Results (version 1)
 
 Single agent, measured on 2026-12-23. All models use Ollama's default 4-bit version and a 4,096-token context.
 
@@ -71,11 +77,15 @@ We ran `scripts/tune_agent.py --model qwen2.5:3b --dry-run`, which tries five ot
 
 The gain held up (5 better, 0 worse, p = 0.03), but the tuner **refused** it for taking 2.5 times as long. Its limit is 1.5 times. If you would rather wait for better results, raise the limit with `--max-slowdown 3` and leave out `--dry-run`. `--rollback` returns to the previous settings.
 
+## Long jobs: LRAB
+
+`lrab.py` runs Buddy on [LRAB](https://github.com/Mingbird/Mingbird-agent), a public benchmark of long file and coding jobs written by the authors of another agent, Mingbird. It uses their scorer without its AI judge, their time limits and their stop-and-resume test. A guard keeps the agent inside the task folder and off the network. We publish no LRAB score until a full held-out run is finished.
+
 ## How it works
 
 - `run.py` drives the agent loop the app uses, `WorkspaceWindow._stream_once`, with its real file tools. Offline mode is on, there is no shell, and every path must stay inside a temporary folder.
-- There are 12 kinds of task. Names, numbers and positions change with the seed. Checkers look at the files and the answer, never at what the model says it did.
-- Six kinds are for tuning ("train"). The other six decide whether a change is kept ("heldout").
+- Version 1 had 12 kinds of task. Names, numbers and positions change with the seed. Checkers look at the files and the answer, never at what the model says it did.
+- In version 1, six kinds were for tuning ("train"). The other six decided whether a change is kept ("heldout").
 - Every action is approved automatically, so mistakes a person would stop still count.
 - `single` answers once. `recheck` has the same agent check its work. `team` adds a reviewer that starts fresh and can only read, and its findings go back for one fix.
 - Strategies take turns within each task. Intervals are 95% Wilson intervals, and p comes from an exact one-sided sign test on matching runs.

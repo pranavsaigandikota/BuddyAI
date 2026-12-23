@@ -22,13 +22,16 @@ Atomic Agent is the strongest direct competitor, and it is ahead of BuddyAI on s
 - An isolated corrector did help an 8B model on long app tasks, from 5.4% to 8.9% completed ([2604.11465](https://arxiv.org/abs/2604.11465)).
 - Half of one winning tuned prompt was a memorised answer key ([2610.12601](https://arxiv.org/abs/2610.12601)). This is why our tuner decides on different kinds of task from the ones it learns on.
 
-## Three selling points
+## Four selling points
 
 | | For | Why switch | Proof |
 | --- | --- | --- | --- |
 | **1. Offline you can check** (first release) | IT leads and people with confidential files | An administrator sets it, mistakes fail closed, and one command shows that each channel is refused | `python scripts/verify_offline.py` |
 | **2. Success rates for small models** | People with ordinary PCs | They see which small model is worth using: Qwen3 4B passed 79% of our file tasks and Qwen2.5 3B passed 46%. They can run the same test on their own PC | `python benchmarks/run.py --model qwen2.5:3b` |
 | **3. Tuning that has to prove itself** | Tinkerers and AI engineers | A new profile needs a significant held-out gain within time and memory limits, cannot touch permissions, and rolls back with one command. In [our run](../benchmarks/README.md#does-tuning-help) it refused a real gain for being too slow | `python scripts/tune_agent.py --model qwen2.5:3b` |
+| **4. A setup tested on your PC** | People who want a bigger model than their graphics card can hold | Buddy tests installed models on real tasks, moves off a crowded graphics card, and says when an old test no longer counts. gpt-oss 20B passed [11 of 16 unseen tasks](SELF_FITTING.md#what-we-found) with no graphics card | `python scripts/fit_check.py` |
+
+The fourth is the most distinctive, but it is the least proven: one fast PC, small samples, and a repair tested only against a simulated crash. Tools such as [llmfit](https://github.com/AlexsJones/llmfit) already recommend models by hardware, so the difference is testing on real tasks and repairing while running.
 
 We start with the first because it is finished, takes seconds to demonstrate, and matters to buyers who cannot use cloud assistants.
 

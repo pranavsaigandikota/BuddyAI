@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import AsyncIterator, Iterator
@@ -231,14 +232,55 @@ async def astream(messages: list[dict], tools: list[dict] | None = None,
     yield asm.final()
 
 
+class ReplyError(RuntimeError):
+    """Ollama is running but could not turn the model's reply into an answer, for example because of a malformed tool call."""
+
+
+def _reason(raw: bytes) -> str:
+    try:
+        return str(json.loads(raw).get("error") or "")[:300]
+    except (ValueError, AttributeError):
+        return raw.decode("utf-8", "replace")[:300]
+
+
 def _local_stream(body: dict) -> Iterator[dict]:
+    """Ollama's reply. If the engine stops before the first word, repair the placement and ask again."""
+    from fit import fitter
+
     net_policy.check_model(body.get("model"))
+    model = str(body.get("model") or "")
+    for attempt in range(3):
+        sent, started = fitter.apply(body), False
+        try:
+            for chunk in _local_once(sent):
+                msg = chunk.get("message") or {}
+                started = started or bool(msg.get("content") or msg.get("tool_calls") or msg.get("thinking"))
+                yield chunk
+                if chunk.get("done"):
+                    fitter.finished(model, chunk, sent.get("options"))
+            return
+        except (ReplyError, ConnectionResetError) as e:
+            again = fitter.failed(model, str(e))
+            if started or not again or attempt == 2:
+                raise e if isinstance(e, ReplyError) else ReplyError(str(e)) from e
+            log.warning("the engine stopped (%s); trying again", e)
+
+
+def _local_once(body: dict) -> Iterator[dict]:
     req = urllib.request.Request(f"{LLM.host.rstrip('/')}/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as resp:
+    try:
+        resp = urllib.request.urlopen(req, timeout=300)
+    except urllib.error.HTTPError as e:
+        why = _reason(e.read()) or f"HTTP {e.code}"
+        raise (ReplyError if e.code >= 500 else RuntimeError)(why) from e
+    with resp:
         for line in resp:
             if line.strip():
-                yield json.loads(line)
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise ReplyError(str(chunk["error"])[:300])
+                yield chunk
 
 
 def chat_stream(body: dict, use_cloud: bool) -> Iterator[dict]:

@@ -4,7 +4,7 @@ Design rules:
 * Every tool returns a short plain-text result the model can speak from.
 * Anything that edits files makes a ``.jarvis.bak`` backup and only writes under
   ``ACTIONS.write_roots``. Shell commands pass a destructive-command blocklist.
-* Typing/pasting goes to the user's *work window* (last focused non-JARVIS window),
+* Typing/pasting goes to the user's *work window* (last focused non-Buddy window),
   so talking to the HUD never redirects edits into the HUD itself.
 
 ``python actions_mcp.py --schemas`` prints the MCP tool list as JSON.
@@ -259,7 +259,7 @@ TOOL_SCHEMAS: list[dict] = [
             "description": (
                 "Control the user's Govee light bulbs. action: on | off | color (color = a name like 'red', "
                 "'warm white', or a hex code; optional level) | brightness (level 1-100) | scene (scene = focus, "
-                "reading, relax, night, movie, party, jarvis, or 'screen sync' for four bulbs to follow the four "
+                "reading, relax, night, movie, party, buddy, or 'screen sync' for four bulbs to follow the four "
                 "quadrants of the center third of the screen while BuddyAI is idle) | status | scan | open_controls "
                 "(open the standalone Govee Screen Sync desktop app when asked to open Govee or its controls). "
                 "For requests to sync the bulbs to the screen, use action scene with scene 'screen sync'. "
@@ -472,7 +472,7 @@ def explicit_action_request(user_text: str) -> bool:
     if not text or text.startswith(("[Gesture]", "[Presence]")):
         return False
     if re.fullmatch(r"(yes|yeah|yep|sure|ok(ay)?|do it|go ahead|confirm|proceed)( please)?[.!]*", text, re.I):
-        return True  # confirming something JARVIS just proposed
+        return True  # confirming something Buddy just proposed
     return len(text.split()) >= 2 and bool(_ACTION_WORDS.search(text))
 
 

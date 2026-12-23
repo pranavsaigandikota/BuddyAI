@@ -776,6 +776,19 @@ def verify_and_heal(host: str = LLM.host, *, auto_start: bool = True) -> dict[st
         warnings.append(f"No chat model installed yet. Buddy will recommend {prof.recommended_chat} (default floor: {prof.universal_default}).")
     if ollama_ok and not has_embed:
         warnings.append("Memory embedding model (nomic-embed-text) is missing.")
+    from fit import changed, fitter
+
+    actions.extend(fitter.report())
+    if ollama_ok:
+        try:
+            import pc_tools
+
+            tested = pc_tools._routing_cfg().get("fit_test")
+            stale = changed(tested)
+            if stale:
+                warnings.append(f"{tested['model']} was tested on a different setup ({'; '.join(stale)}). Run scripts/fit_check.py again to be sure it still works.")
+        except Exception:
+            log.exception("could not compare with the last fit check")
 
     report = {
         "ok": ollama_ok and len(chat_installed) > 0,
@@ -802,6 +815,23 @@ def verify_and_heal(host: str = LLM.host, *, auto_start: bool = True) -> dict[st
         "top_learned_models": ledger.get_stats()[:5],
     }
     return report
+
+
+def spoken_report(report: dict[str, Any], model: str) -> str:
+    """The health check as a few sentences that can be read aloud: what works, what was repaired, what needs you."""
+    fixed, problems = list(report.get("actions_taken") or []), list(report.get("warnings") or [])
+    if not report.get("ollama_ok"):
+        return " ".join(["My model engine, Ollama, isn't running, and I couldn't start it.", *fixed[-1:],
+                         "Start Ollama, or reinstall it from ollama.com, then ask me again."])
+    if not report.get("ok"):
+        return "The engine is running, but no chat model is installed. " + " ".join(problems[:2])
+    speed = next((s for s in ledger.get_stats(model) if s.get("avg_tok_s")), None)
+    said = [f"I'm running on {model}" + (f", at about {speed['avg_tok_s']:.0f} tokens a second lately." if speed else ".")]
+    if fixed:
+        said.append("I fixed this: " + " ".join(f if f.endswith(".") else f + "." for f in fixed))
+    said.append("One thing needs attention: " + problems[0] if len(problems) == 1 else
+                f"{len(problems)} things need attention. " + " ".join(problems) if problems else "Everything checks out.")
+    return " ".join(said)
 
 
 class IdleEvictor:

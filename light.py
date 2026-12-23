@@ -1,4 +1,4 @@
-"""Govee bulbs as JARVIS's status lights, synced to the voice and thinking light show.
+"""Govee bulbs as Buddy's status lights, synced to the voice and thinking light show.
 
 Backends, tried in order:
 1. LAN (UDP 4001/4002/4003, needs "LAN Control" on in the Govee app) - fast enough for sound sync & light shows.
@@ -7,8 +7,8 @@ Backends, tried in order:
    and the bulbs are retried every minute.
 
 Supports multiple Govee bulbs simultaneously (saved under ``bulbs`` in data/light.json) and runs a
-multi-bulb chasing/color-shifting light show while JARVIS is thinking.
-When JARVIS goes back to idle each bulb returns to whatever it showed before (or follows the screen
+multi-bulb chasing/color-shifting light show while Buddy is thinking.
+When Buddy goes back to idle each bulb returns to whatever it showed before (or follows the screen
 if "ambient screen sync" is on).
 """
 from __future__ import annotations
@@ -51,7 +51,7 @@ THINKING_PALETTE = (
     (210, 80, 255),   # magenta
     (76, 175, 255),   # arc blue
 )
-AGENT_RGB = (255, 159, 67)  # background agent team at work while JARVIS is otherwise idle
+AGENT_RGB = (255, 159, 67)  # background agent team at work while Buddy is otherwise idle
 WAKE_RGB = (200, 245, 255)
 DONE_RGB = (54, 224, 122)
 NAMED = {
@@ -60,7 +60,7 @@ NAMED = {
     "magenta": (255, 0, 200), "cyan": (0, 230, 255), "teal": (0, 200, 160), "turquoise": (40, 220, 200),
     "white": (255, 255, 255), "gold": (255, 170, 20), "lime": (150, 255, 0), "indigo": (75, 0, 255),
     "aqua": (0, 255, 220), "amber": (255, 150, 0), "coral": (255, 90, 70), "lavender": (190, 150, 255),
-    "jarvis": (76, 201, 255), "arc reactor": (120, 220, 255),
+    "buddy": (76, 201, 255), "jarvis": (76, 201, 255), "arc reactor": (120, 220, 255),
 }
 KELVIN = {"warm white": 2700, "warm": 2700, "soft white": 3000, "neutral": 4000, "daylight": 5600, "cool white": 6500, "cool": 6500}
 SCENES = {
@@ -70,6 +70,7 @@ SCENES = {
     "night": {"rgb": (255, 80, 10), "brightness": 12},
     "movie": {"rgb": (60, 30, 140), "brightness": 15},
     "party": {"rgb": (255, 0, 200), "brightness": 100},
+    "buddy": {"rgb": (76, 201, 255), "brightness": 80},
     "jarvis": {"rgb": (76, 201, 255), "brightness": 80},
 }
 
@@ -325,7 +326,7 @@ class LightSync(threading.Thread):
         self._flash: tuple[tuple[int, int, int], float] | None = None
         self._active_since = 0.0
         self._idle_since = time.time()
-        self._snapshots: dict[str, dict] = {}  # each bulb's own state, restored when JARVIS goes idle
+        self._snapshots: dict[str, dict] = {}  # each bulb's own state, restored when Buddy goes idle
         self._sent: dict[str, tuple[tuple[int, int, int], float]] = {}
         self._env = 0.0
         self._next_retry = 0.0
@@ -427,7 +428,7 @@ class LightSync(threading.Thread):
         bus.emit("light_state", {"backend": "screen", "count": 0})
         if not self._warned:
             self._warned = True
-            bus.emit("toast", "Govee bulbs not reachable - showing JARVIS's status as a screen-edge glow instead. "
+            bus.emit("toast", "Govee bulbs not reachable - showing Buddy's status as a screen-edge glow instead. "
                               "I'll keep trying to reconnect.")
 
     def _on_enabled(self, on: bool) -> None:
@@ -440,7 +441,7 @@ class LightSync(threading.Thread):
         self._flash = (rgb, time.time() + seconds)
 
     def command(self, action: str, color: str = "", level: int | None = None, scene: str = "") -> str:
-        """Voice/tool control. Changes become each bulb's own state, kept after JARVIS goes idle."""
+        """Voice/tool control. Changes become each bulb's own state, kept after Buddy goes idle."""
         action = (action or "").lower()
         if action == "open_controls":
             script = LEGACY.with_name("app.py")
@@ -571,7 +572,7 @@ class LightSync(threading.Thread):
             return None
 
     def _desired(self, now: float) -> tuple[str, tuple[int, int, int], float] | None:
-        """(mode, base_colour, intensity 0-1) JARVIS wants to show right now, or None for idle."""
+        """(mode, base_colour, intensity 0-1) Buddy wants to show right now, or None for idle."""
         if self._flash and now < self._flash[1]:
             return "flash", self._flash[0], 1.0
         st = self.status

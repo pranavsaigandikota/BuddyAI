@@ -46,7 +46,7 @@ def main() -> None:
         print(s["id"], "preview:", r)
     r = run_blender({"kind": "shot", "shot": SHOTS[0], "out": str(OUT / "s1"), "samples": 16}, blend, OUT / "job_s1.json")
     print("s1 video:", r, f"{time.time() - t0:.1f}s")
-    r = run_blender({"kind": "title", "text": "THE LITTLE ROBOT", "subtitle": "a JARVIS studio test", "seconds": 2, "out": str(OUT / "title.mp4")},
+    r = run_blender({"kind": "title", "text": "THE LITTLE ROBOT", "subtitle": "a Buddy studio test", "seconds": 2, "out": str(OUT / "title.mp4")},
                     None, OUT / "job_title.json")
     print("title:", r)
     r = run_blender({"kind": "edit", "clips": [str(OUT / "title.mp4"), str(OUT / "s1.mp4")], "out": str(OUT / "final.mp4")}, None, OUT / "job_edit.json")

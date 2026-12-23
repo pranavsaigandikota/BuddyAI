@@ -1,11 +1,11 @@
-﻿# Enable Wake-on-LAN on Ethernet/Wi-Fi adapters + persist preferred MAC for JARVIS.
+﻿# Enable Wake-on-LAN on Ethernet/Wi-Fi adapters + persist preferred MAC for Buddy.
 # Run elevated (Admin) once. BIOS/UEFI Wake-on-LAN must still be enabled by you.
 $ErrorActionPreference = "Continue"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $data = Join-Path $root "data"
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 
-Write-Host "=== JARVIS Wake-on-LAN setup ===" -ForegroundColor Cyan
+Write-Host "=== Buddy Wake-on-LAN setup ===" -ForegroundColor Cyan
 
 Get-NetAdapter | Where-Object { $_.MacAddress -and $_.Status -ne "Not Present" } | ForEach-Object {
     $n = $_.Name

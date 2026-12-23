@@ -38,4 +38,4 @@ async def main(goal: str) -> None:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    asyncio.run(main(" ".join(sys.argv[1:]) or "Open Notepad and type: Hello from JARVIS"))
+    asyncio.run(main(" ".join(sys.argv[1:]) or "Open Notepad and type: Hello from Buddy"))

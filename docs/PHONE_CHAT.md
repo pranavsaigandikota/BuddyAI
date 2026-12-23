@@ -1,6 +1,6 @@
-# Phone ↔ JARVIS (Tailscale text channel)
+# Phone ↔ Buddy (Tailscale text channel)
 
-Text JARVIS from your phone over a private Tailscale mesh. Ollama stays on `127.0.0.1` — never exposed to the public internet.
+Text Buddy from your phone over a private Tailscale mesh. Ollama stays on `127.0.0.1` — never exposed to the public internet.
 
 ## What you get
 
@@ -18,14 +18,14 @@ Text JARVIS from your phone over a private Tailscale mesh. Ollama stays on `127.
 Tailscale is **not** installed on this PC right now. Until it is:
 
 - Phone chat binds to `127.0.0.1` only (local dry-run).
-- Your phone cannot reach JARVIS over the mesh.
+- Your phone cannot reach Buddy over the mesh.
 
 **Do this:**
 
 1. Install [Tailscale](https://tailscale.com/download) on the **PC** and on your **phone**.
 2. Sign both into the **same tailnet** (same account / invite).
 3. Confirm: `tailscale ip -4` on the PC prints a `100.x.y.z` address.
-4. Restart JARVIS. Tray → **Phone chat URL** (copies URL + token).
+4. Restart Buddy. Tray → **Phone chat URL** (copies URL + token).
 
 Optional hardening (admin console → Access controls):
 
@@ -44,15 +44,15 @@ Prefer MagicDNS names (`http://your-pc-name:8765`) once enabled in the admin con
 
 Checked on this machine: **no Google Drive sync folder** and **no** `data/gdrive_token.json`.
 
-Until you set one of these up, JARVIS shares files as **Tailscale chat media links** only (private to whoever has the token on your tailnet). That is enough for most “look at this screenshot” cases.
+Until you set one of these up, Buddy shares files as **Tailscale chat media links** only (private to whoever has the token on your tailnet). That is enough for most “look at this screenshot” cases.
 
 **To enable Drive copies for yourself:**
 
 - Install [Google Drive for desktop](https://www.google.com/drive/download/) so a sync folder appears, **or**
-- Tray → **Show agent browser** → sign into Drive once in the JARVIS Brave profile (future API path), **or**
+- Tray → **Show agent browser** → sign into Drive once in the Buddy Brave profile (future API path), **or**
 - Place an OAuth token at `data/gdrive_token.json` (not wired for upload yet — sync folder is the simple path).
 
-Drive “Anyone with the link” for **your own** files to **you** is fine. JARVIS still will not email others.
+Drive “Anyone with the link” for **your own** files to **you** is fine. Buddy still will not email others.
 
 ### 3. Wake-on-LAN / remote power-on
 
@@ -88,9 +88,9 @@ powershell -ExecutionPolicy Bypass -File scripts\send_wol.ps1
 
 `POST /api/wake` on the phone chat server only works while **this** PC (or another always-on agent on the LAN) is already up — it cannot answer HTTP when the machine is cold.
 
-## How to text JARVIS
+## How to text Buddy
 
-1. Start JARVIS (`run_jarvis.bat`).
+1. Start Buddy (`run_buddy_voice.bat`).
 2. Tray → **Phone chat URL** → paste into the phone browser (Safari/Chrome).
 3. Enter the token (copied with the URL; also in `data/phone_chat_auth.json`).
 4. Type. Replies stream live. Attach images with the 🖼 button.
@@ -111,7 +111,7 @@ curl -s -H "X-Jarvis-Token: YOUR_TOKEN" -H "Content-Type: application/json" \
   http://127.0.0.1:8765/api/message
 ```
 
-## Config (`JARVIS_` env vars)
+## Config (`BUDDY_` env vars)
 
 | Var | Default | Meaning |
 |-----|---------|---------|
@@ -136,11 +136,11 @@ Emits bus event `phone_share` → phone UI shows the image (and Drive note if av
 .venv\Scripts\python.exe scripts\phone_chat_test.py
 ```
 
-Checks: server starts on localhost, bad token → 401, good token message round-trip (dry-run loopback brain if JARVIS not running).
+Checks: server starts on localhost, bad token → 401, good token message round-trip (dry-run loopback brain if Buddy not running).
 
 ## Security notes
 
 - Never open Ollama publicly; keep it on `127.0.0.1:11434`.
 - Phone chat requires the token even on Tailscale.
-- Do not set `JARVIS_PHONE_CHAT_ALLOW_ALL=1` unless you understand the exposure.
-- Binding security for JARVIS itself is unchanged: no send-email / no purchase.
+- Do not set `BUDDY_PHONE_CHAT_ALLOW_ALL=1` unless you understand the exposure.
+- Binding security for Buddy itself is unchanged: no send-email / no purchase.

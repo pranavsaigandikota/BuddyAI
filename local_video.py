@@ -472,7 +472,7 @@ def render(job):
                 finally:
                     execution_state(0x80000000)
         except VideoCancelled:
-            status(job, "cancelled", detail="Stopped from Jarvis Hub")
+            status(job, "cancelled", detail="Stopped from Buddy Hub")
         open_completed_video(job)
 
 

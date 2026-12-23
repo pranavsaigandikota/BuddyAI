@@ -38,10 +38,10 @@ assert capture(1)._stt_q.empty(), 'brief noise triggered a candidate'
 assert capture(20,.001)._stt_q.empty(), 'below-floor noise triggered a candidate'
 assert not capture(20)._stt_q.empty(), 'soft sustained speech was missed'
 assert not a.WAKE_PREFIX.match('Billy check the weather')
-assert not a.WAKE_PREFIX.match('Jarvis check the weather')
-assert not a.WAKE_PREFIX.match('Hey Jarvison check the weather')
-assert a.WAKE_PREFIX.match('Hey, Jarvis, check the weather')
-assert a.WAKE_PREFIX.match('Hey Jarvis, check the weather')
+assert not a.WAKE_PREFIX.match('Buddy check the weather')
+assert not a.WAKE_PREFIX.match('Hey Buddyon check the weather')
+assert a.WAKE_PREFIX.match('Hey, Buddy, check the weather')
+assert a.WAKE_PREFIX.match('Hey Buddy, check the weather')
 
 # Check that rejected candidates have no wake/light events and accepted text stays intact.
 import voiceprint
@@ -60,14 +60,14 @@ def transcribe(raw, accepted=True):
     seg=SimpleNamespace(text=raw,no_speech_prob=.01,avg_logprob=-.2)
     listener.stt=SimpleNamespace(transcribe=lambda *args,**kw:([seg],None))
     state=SimpleNamespace(status=a.Status.IDLE,set_status=lambda *v:events.append(('status',v)))
-    gate=SimpleNamespace(evaluate=lambda *args,**kw:(accepted,'test'))
+    gate=SimpleNamespace(ready=False,evaluate=lambda *args,**kw:(accepted,'test'))
     with patch.object(a,'state',state),patch.object(a.bus,'emit',lambda *v:events.append(v)),patch.object(voiceprint,'gate',gate):
         try: listener._stt_loop()
         except Finished: pass
     return events,output
 assert transcribe('background conversation')==([],[])
-assert transcribe('Hey Jarvis check my calendar',False)==([],[])
-events,output=transcribe('Hey Jarvis compare the prices and include delivery costs')
+assert transcribe('Hey Buddy check my calendar',False)==([],[])
+events,output=transcribe('Hey Buddy compare the prices and include delivery costs')
 assert output==['compare the prices and include delivery costs']
 assert ('wake',None) in events
 print('PASS: silent ambient capture, impulse rejection, minimum volume, soft speech capture, no automatic follow-up, wake boundary, speaker rejection, complete accepted request')

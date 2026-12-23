@@ -1,5 +1,5 @@
 """Procedural futuristic UI sounds (no audio files). Played on the speaker's effects channel,
-which is mixed into the output but never counts as JARVIS speaking."""
+which is mixed into the output but never counts as Buddy speaking."""
 from __future__ import annotations
 
 import numpy as np

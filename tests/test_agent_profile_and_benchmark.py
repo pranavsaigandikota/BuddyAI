@@ -53,6 +53,28 @@ def _solve(task: str, root: Path, prompt: str) -> str:
     if task == "combine":
         lines = [f"{re.search(r'Region: (.+)', v)[1]}: {re.search(r'sold: (.+)', v)[1]}" for v in text.values()]
         (root / "summary.txt").write_text("\n".join(lines))
+    if task == "count_files":
+        return f"There are {sum(n.endswith('.csv') for n in text)} files."
+    if task == "change_ini":
+        s, n = re.search(r"The (\w+) service", prompt)[1], re.search(r"workers to (\d+)", prompt)[1]
+        (root / f"{s}.ini").write_text(re.sub(r"workers = \d+", f"workers = {n}", text[f"{s}.ini"]), encoding="utf-8")
+    if task == "append_line":
+        (root / "todo.txt").write_text(text["todo.txt"] + prompt.rsplit(": ", 1)[1] + "\n", encoding="utf-8")
+    if task == "cross_reference":
+        who = re.search(r"does (\w+) live", prompt)[1]
+        cid = re.search(rf"(\d+),{who}", text["customers.csv"])[1]
+        return re.search(rf"{cid},(\w+)", text["addresses.csv"])[1]
+    if task == "which_file":
+        who = re.search(r"mentions (\w+)\?", prompt)[1]
+        return next(n for n, v in text.items() if who in v)
+    if task == "change_extension":
+        for p in root.glob("*.jpeg"):
+            p.rename(p.with_suffix(".jpg"))
+    if task == "remove_line":
+        out = prompt.split(" ", 1)[0]
+        (root / "guests.txt").write_text(text["guests.txt"].replace(f"{out}\n", ""), encoding="utf-8")
+    if task == "copy_file":
+        (root / "report-backup.txt").write_text(text["report.txt"], encoding="utf-8")
     return "Done."
 
 
@@ -80,7 +102,7 @@ def test_checkers_catch_collateral_damage(tmp_path):
 
 def test_splits_share_no_task():
     splits = {s: {n for n, (x, _f) in T.TASKS.items() if x == s} for s in ("train", "heldout")}
-    assert len(splits["train"]) == len(splits["heldout"]) == 6 and not splits["train"] & splits["heldout"]
+    assert len(splits["train"]) == 12 and len(splits["heldout"]) == 8 and not splits["train"] & splits["heldout"]
 
 
 @pytest.mark.parametrize("values", [
@@ -166,3 +188,17 @@ def test_lean_tools_keep_builders_when_asked_for():
     names = {t["function"]["name"] for t in pc_tools.tools_for("rename my file", "lean")}
     assert "audit_website" not in names and {"read_file", "run_powershell"} <= names
     assert "audit_website" in {t["function"]["name"] for t in pc_tools.tools_for("build me a website", "lean")}
+
+
+def test_benchmarks_give_the_gpu_back():
+    import time
+
+    import share_gpu
+
+    stopped, free = [], iter([9000, 5000, 2000])
+    with share_gpu.Yield(lambda: stopped.append(1), 3000, probe=lambda: next(free, 2000), every_s=0.01) as watch:
+        time.sleep(0.3)
+    assert watch.fired and stopped == [1]
+    levels = iter([1000, 9500, 1000] + [9500] * 10)
+    assert share_gpu.wait_for_room(9000, steady_s=6, probe=lambda: next(levels), sleep=lambda _s: None) == 15
+    assert share_gpu.wait_for_room(9000, probe=lambda: None) == 0

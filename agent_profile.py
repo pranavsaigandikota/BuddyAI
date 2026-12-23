@@ -21,11 +21,12 @@ log = logging.getLogger("jarvis.profile")
 
 PROFILE_FILE = DATA_DIR / "agent_profiles.json"
 STRATEGIES = ("single", "recheck", "team")
-DEFAULT: dict[str, Any] = {"strategy": "single", "tools": "full", "temperature": None, "max_rounds": 10}
+DEFAULT: dict[str, Any] = {"strategy": "single", "tools": "full", "temperature": None, "max_rounds": 10, "think": "auto"}
 LIMITS: dict[str, Callable[[Any], bool]] = {
     "strategy": lambda v: v in STRATEGIES,
     "tools": lambda v: v in ("full", "lean"),
     "temperature": lambda v: v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1),
+    "think": lambda v: v in ("auto", "off", "low"),
     "max_rounds": lambda v: isinstance(v, int) and not isinstance(v, bool) and 4 <= v <= 16,
 }
 READ_TOOLS = frozenset({"list_folder", "read_file", "find_files", "search_text"})

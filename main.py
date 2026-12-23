@@ -1,4 +1,4 @@
-"""JARVIS HUD - a small always-on-top panel in the bottom-right corner.
+"""Buddy HUD - a small always-on-top panel in the bottom-right corner.
 
 Control bar (always visible, also when collapsed):
   Mic | Camera | Screen | Voice | Wake mode | Talk | Stop
@@ -28,12 +28,12 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from config import AUDIO, VOICE
+from config import AUDIO, VOICE, documents_dir
 from core import Status, bus, settings, setup_logging, wake_phrase
 
 log = logging.getLogger("jarvis.hud")
 
-WAKE_LABEL = AUDIO.wake_word.strip().title() or "Hey Jarvis"
+WAKE_LABEL = AUDIO.wake_word.strip().title() or "Hey Buddy"
 
 STATUS_STYLE = {
     Status.BOOTING: ("#6b7a99", "Starting up"),
@@ -120,7 +120,7 @@ def start_hotkeys(bridge: Bridge) -> None:
 
 
 def _jarvis_character() -> tuple[str, str]:
-    """JARVIS's character identity and colour, as chosen in the Buddy app."""
+    """Buddy's character identity and colour, as chosen in the Buddy app."""
     import json
 
     from config import DATA_DIR
@@ -137,7 +137,7 @@ def make_hud_character():
     from mascot import Mascot
 
     class HudCharacter(Mascot):
-        """JARVIS's character in the HUD header; status colour is ignored, pulse means working."""
+        """Buddy's character in the HUD header; status colour is ignored, pulse means working."""
 
         def __init__(self) -> None:
             identity, color = _jarvis_character()
@@ -225,7 +225,7 @@ class IconToggle(QPushButton):
 
 
 def exclude_from_capture(widget: QWidget, excluded: bool = True) -> None:
-    """Hide or show a window to screen recorders (JARVIS's own vision included); stays visible on monitor."""
+    """Hide or show a window to screen recorders (Buddy's own vision included); stays visible on monitor."""
     from platform_utils import set_window_capture_excluded
 
     try:
@@ -272,7 +272,7 @@ class EdgeGlow(QWidget):
 
 
 class GhostCursor(QWidget):
-    """JARVIS's own pointer: a click-through overlay that glides to each target while the agent works."""
+    """Buddy's own pointer: a click-through overlay that glides to each target while the agent works."""
 
     ACCENT = QColor("#4cc9ff")
 
@@ -367,7 +367,7 @@ class GhostCursor(QWidget):
             f.setPixelSize(12)
             f.setBold(True)
             p.setFont(f)
-            text = f"JARVIS \u00b7 {self.label}"
+            text = f"Buddy \u00b7 {self.label}"
             w = p.fontMetrics().horizontalAdvance(text) + 18
             bx = x + 22 if x + 22 + w < self.width() else x - w - 8
             box = QRectF(bx, y + 18, w, 22)
@@ -456,7 +456,7 @@ class Hud(QWidget):
         self._ticker_i = 0
         self._reply_text = ""
 
-        self.setWindowTitle("JARVIS")
+        self.setWindowTitle("Buddy")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setStyleSheet(CSS)
@@ -490,7 +490,7 @@ class Hud(QWidget):
         header = QHBoxLayout()
         header.setSpacing(6)
         self.orb = make_hud_character()
-        title = QLabel("JARVIS")
+        title = QLabel("Buddy")
         title.setObjectName("title")
         self.status_lbl = QLabel("Starting up")
         self.status_lbl.setObjectName("status")
@@ -594,7 +594,7 @@ class Hud(QWidget):
         self.btn_hud_plus.clicked.connect(self.open_workspace_window)
         row.addWidget(self.btn_hud_plus)
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Message JARVIS")
+        self.input.setPlaceholderText("Message Buddy")
         self.input.returnPressed.connect(self._send_text)
         self.input.textChanged.connect(lambda _t: self._sync_hud_primary())
         row.addWidget(self.input, 1)
@@ -756,7 +756,7 @@ class Hud(QWidget):
         icon = self._orb_icon(STATUS_STYLE[Status.BOOTING][0])
         self.app.setWindowIcon(icon)
         self.tray = QSystemTrayIcon(icon, self)
-        self.tray.setToolTip("JARVIS \u2013 starting")
+        self.tray.setToolTip("Buddy \u2013 starting")
         menu = QMenu()
         menu.addAction("Show panel\tCtrl+Alt+J", self.toggle_visible)
         menu.addAction("Open Workspace Command Center", self.open_workspace_window)
@@ -766,8 +766,8 @@ class Hud(QWidget):
         jobs_menu.aboutToShow.connect(lambda: self._fill_jobs_menu(jobs_menu))
         routines_menu = menu.addMenu("Routines (scheduled checks)")
         routines_menu.aboutToShow.connect(lambda: self._fill_routines_menu(routines_menu))
-        self.teach_action = menu.addAction("Teach JARVIS a skill (show it once)\u2026", self._toggle_teach)
-        menu.addAction("Open JARVIS workspace folder", self._open_workspace)
+        self.teach_action = menu.addAction("Teach Buddy a skill (show it once)\u2026", self._toggle_teach)
+        menu.addAction("Open Buddy workspace folder", self._open_workspace)
         menu.addAction("Phone chat URL", self._show_phone_chat_url)
         menu.addSeparator()
         self.tray_toggles: dict[str, QAction] = {}
@@ -776,7 +776,7 @@ class Hud(QWidget):
             ("tts_enabled", "Spoken replies"), ("wake_word_required", f"Require \u201c{wake_phrase()}\u201d"), ("sfx_enabled", "Sound effects"),
             ("agents_watch", "Watch agents work (tiled windows, own cursors)"),
             ("agent_browser_visible", "Show agent browser (to sign in to Gmail etc.)"),
-            ("light_enabled", "Govee light shows JARVIS status"), ("light_screen_sync", "Govee light follows screen when idle"),
+            ("light_enabled", "Govee light shows Buddy status"), ("light_screen_sync", "Govee light follows screen when idle"),
             ("hide_from_capture", "Hide from screen recorders"),
             ("shortcuts_enabled", "Enable global keyboard shortcuts"),
         ):
@@ -794,7 +794,7 @@ class Hud(QWidget):
         voices.aboutToShow.connect(lambda: [a.setChecked(n == settings.voice) for n, a in self.voice_actions.items()])
         menu.addSeparator()
         menu.addAction("New conversation (keep memory)", lambda: self.jarvis and self.jarvis.brain.reset_conversation())
-        menu.addAction("Quit JARVIS", self.quit)
+        menu.addAction("Quit Buddy", self.quit)
         menu.aboutToShow.connect(lambda: [a.setChecked(getattr(settings, k)) for k, a in self.tray_toggles.items()])
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
@@ -820,7 +820,7 @@ class Hud(QWidget):
     def _fill_routines_menu(self, m: QMenu) -> None:
         m.clear()
         if not self.routines:
-            m.addAction("No routines yet \u2013 ask JARVIS to set one up").setEnabled(False)
+            m.addAction("No routines yet \u2013 ask Buddy to set one up").setEnabled(False)
             return
         for r in self.routines:
             sub = m.addMenu(("\u23f0 " if r["enabled"] else "\u23f8 ") + r["name"])
@@ -836,7 +836,7 @@ class Hud(QWidget):
 
     @staticmethod
     def _open_workspace() -> None:
-        path = os.path.join(os.path.expanduser("~"), "Documents", "JARVIS", "workspace")
+        path = str(documents_dir() / "workspace")
         os.makedirs(path, exist_ok=True)
         os.startfile(path)
 
@@ -856,7 +856,7 @@ class Hud(QWidget):
             from phone_chat import AUTH_PATH, phone_chat_token, phone_chat_url
             url = phone_chat_url()
             if not url:
-                self.tray.showMessage("JARVIS", "Phone chat is not running yet (still booting, or disabled).",
+                self.tray.showMessage("Buddy", "Phone chat is not running yet (still booting, or disabled).",
                                       QSystemTrayIcon.MessageIcon.Warning, 5000)
                 return
             token = phone_chat_token()
@@ -865,12 +865,12 @@ class Hud(QWidget):
             self.tray.showMessage("Phone chat URL (copied)", tip, QSystemTrayIcon.MessageIcon.Information, 8000)
             bus.emit("toast", f"Phone chat: {url}")
         except Exception as e:
-            self.tray.showMessage("JARVIS", f"Phone chat: {e}", QSystemTrayIcon.MessageIcon.Warning, 5000)
+            self.tray.showMessage("Buddy", f"Phone chat: {e}", QSystemTrayIcon.MessageIcon.Warning, 5000)
 
     def _refresh_tray(self) -> None:
         color, label = STATUS_STYLE.get(self.status, STATUS_STYLE[Status.IDLE])
         self.tray.setIcon(self._orb_icon(color, ring=not settings.mic_enabled))
-        self.tray.setToolTip(f"JARVIS \u2013 {self.status_lbl.text()}  (Ctrl+Alt+J panel)")
+        self.tray.setToolTip(f"Buddy \u2013 {self.status_lbl.text()}  (Ctrl+Alt+J panel)")
 
     def toggle_visible(self) -> None:
         settings.set("hud_visible", not self.isVisible())
@@ -977,19 +977,19 @@ class Hud(QWidget):
             self._sync_hud_primary()
         elif name == "boot":
             self.boot_lbl.setText(payload)
-            self.tray.setToolTip(f"JARVIS \u2013 {payload}")
+            self.tray.setToolTip(f"Buddy \u2013 {payload}")
         elif name == "boot_done":
             self.boot_lbl.setText(
                 f"{payload['model']} \u00b7 voice: {payload['voice']} \u00b7 {payload['facts']} facts, {payload['episodes']} memories"
             )
             if not self.isVisible():
                 self.tray.showMessage(
-                    "JARVIS is online",
+                    "Buddy is online",
                     f"Running in the background. Say \u201c{WAKE_LABEL}\u201d.\nCtrl+Alt+J panel \u00b7 Ctrl+Alt+M mute \u00b7 Ctrl+Alt+Space talk",
                     self._orb_icon(STATUS_STYLE[Status.IDLE][0]), 6000,
                 )
         elif name == "toast" and not self.isVisible():
-            self.tray.showMessage("JARVIS", str(payload), QSystemTrayIcon.MessageIcon.Warning, 6000)
+            self.tray.showMessage("Buddy", str(payload), QSystemTrayIcon.MessageIcon.Warning, 6000)
         elif name == "agent_start":
             self.ghost.begin()
             self._show_hint(f"\u25b6 Taking control: {payload['goal'][:110]}  (Ctrl+Alt+X or say \u201cstop\u201d)", 10000)
@@ -997,20 +997,20 @@ class Hud(QWidget):
             self.jobs_panel.set_jobs(payload)
             QTimer.singleShot(0, self._reanchor)
         elif name == "job_start" and not self.isVisible() and not payload.get("quiet"):
-            self.tray.showMessage("JARVIS agents", f"Job {payload['id']} started: {payload['goal'][:120]}\n"
+            self.tray.showMessage("Buddy agents", f"Job {payload['id']} started: {payload['goal'][:120]}\n"
                                   "Stop it from the tray menu \u2192 Agent jobs.", self._orb_icon("#ff9f43"), 4000)
         elif name == "alert":
             self._show_hint(f"\U0001f514 {payload['title']}: {payload['text'][:200]}", 15000)
-            self.tray.showMessage(f"JARVIS \u2013 {payload['title']}", payload["text"][:250], self._orb_icon("#ffd479"), 10000)
+            self.tray.showMessage(f"Buddy \u2013 {payload['title']}", payload["text"][:250], self._orb_icon("#ffd479"), 10000)
         elif name == "team_board":
             self.activity_lbl.setText(f"\u25b8 Job {payload['job']} \u00b7 {payload['from']}: {payload['text'][:140]}")
         elif name == "routines":
             self.routines = payload
         elif name == "teach_state":
             self.teaching = bool(payload)
-            self.teach_action.setText("Done teaching \u2013 save the skill" if self.teaching else "Teach JARVIS a skill (show it once)\u2026")
+            self.teach_action.setText("Done teaching \u2013 save the skill" if self.teaching else "Teach Buddy a skill (show it once)\u2026")
             if self.teaching:
-                self._show_hint("\u25cf Recording: do the task once in the JARVIS window, then say \u201cdone teaching\u201d.", 12000)
+                self._show_hint("\u25cf Recording: do the task once in the Buddy window, then say \u201cdone teaching\u201d.", 12000)
         elif name == "agent_cursor":
             self.ghost.move_to(payload["x"], payload["y"], payload["label"])
         elif name == "agent_click":
@@ -1064,7 +1064,7 @@ class Hud(QWidget):
             )
             self._show_hint(msg, 8000)
             if not self.isVisible():
-                self.tray.showMessage("JARVIS", msg, QSystemTrayIcon.MessageIcon.Information, 5000)
+                self.tray.showMessage("Buddy", msg, QSystemTrayIcon.MessageIcon.Information, 5000)
 
     def _show_hint(self, text: str, ms: int) -> None:
         self.hint.setText(text)

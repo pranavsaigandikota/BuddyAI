@@ -503,7 +503,7 @@ class Perception:
 
     @property
     def work_window(self) -> WindowInfo:
-        """Last focused window that isn't JARVIS itself (where edits/typing should go)."""
+        """Last focused window that isn't Buddy itself (where edits/typing should go)."""
         return self.screen.window
 
     def set_screen_note(self, note: str) -> None:

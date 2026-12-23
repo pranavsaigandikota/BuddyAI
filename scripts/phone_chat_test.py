@@ -1,4 +1,4 @@
-"""Dry-run validation for the phone chat channel (no full JARVIS / Ollama required).
+"""Dry-run validation for the phone chat channel (no full Buddy / Ollama required).
 
 Checks: server binds, bad token → 401, good token /api/message accepted by a loopback brain.
 """
@@ -18,7 +18,7 @@ import os
 os.environ.setdefault("PYTHONNOUSERSITE", "1")
 os.environ["JARVIS_PHONE_CHAT"] = "1"
 os.environ["JARVIS_PHONE_CHAT_HOST"] = "127.0.0.1"
-os.environ["JARVIS_PHONE_CHAT_PORT"] = "18765"  # avoid clashing with a live JARVIS
+os.environ["JARVIS_PHONE_CHAT_PORT"] = "18765"  # avoid clashing with a live Buddy
 
 
 class FakeReady(threading.Event):

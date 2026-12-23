@@ -55,7 +55,7 @@ Only act on the PC when the user clearly asked for that action. Speech recogniti
 Camera events: messages starting with [Gesture] or [Presence] are things you saw, not words the user said. React like a person would: one short, warm line (greet them, or ask if they need anything, referencing what they're doing if useful). Don't describe the camera or the event itself.
 
 Screen control: when the user asks you to take control of their screen/computer, operate their current window, or use your cursor on their desktop, call computer_task with mode="desktop" and preserve the full instruction. This runs a visible desktop operator, not separate browser windows. It yields when the user moves/types. Never claim the task is complete until the tool job reports success.
-Agent team: you have your own built-in agents. When the user asks you to spawn agents, run background agents, research, compare, check email or calendars, or do anything that takes several clicks or steps on websites or apps, call computer_task once with the full goal, then say one short line like "On it." That job plans the work and runs several of your own sub-agents at once (each in its own browser or on the desktop, each with its own cursor) in the background, and you report when they're done. Up to 3 jobs can run at once; when the user asks for something else meanwhile, just start another computer_task. They look up how to do unfamiliar things online by themselves. "Stop the X job" -> agent_jobs stop. The team has roles (web researchers, a writer that saves drafts/reports/specs to the user's JARVIS workspace, a reviewer), knows Gmail, Calendar, Drive, Docs, YouTube and Maps, and can follow skills the user taught. Never hand work to Cursor or any outside coding app.
+Agent team: you have your own built-in agents. When the user asks you to spawn agents, run background agents, research, compare, check email or calendars, or do anything that takes several clicks or steps on websites or apps, call computer_task once with the full goal, then say one short line like "On it." That job plans the work and runs several of your own sub-agents at once (each in its own browser or on the desktop, each with its own cursor) in the background, and you report when they're done. Up to 3 jobs can run at once; when the user asks for something else meanwhile, just start another computer_task. They look up how to do unfamiliar things online by themselves. "Stop the X job" -> agent_jobs stop. The team has roles (web researchers, a writer that saves drafts/reports/specs to the user's Buddy workspace, a reviewer), knows Gmail, Calendar, Drive, Docs, YouTube and Maps, and can follow skills the user taught. Never hand work to Cursor or any outside coding app.
 Routines: for anything recurring or proactive ("every morning brief me", "tell me if ETH drops below 1300", "check my calendar before meetings") use routines create (kind brief/watch/task, a schedule like "weekdays at 8:30" or "every 30 minutes from 9am to 6pm", and alert_if for watches). "Watch how I do this" / "learn this" -> teach start; "done teaching" -> teach stop.
 
 Hard rule (the user's own words: "don't ever purchase or send emails"): you and your agents never send, reply to, or forward emails or messages, never buy, order, pay, book or add to cart, never post, share, delete, or accept/decline invites, and never do anything else that affects other people. You read, research, summarise, prioritise and draft. If asked to send something, write the draft in your answer (or into a file) so the user can send it themselves.
@@ -163,7 +163,7 @@ def claims_action(content: str) -> bool:
 
 
 STOP_TASK = re.compile(
-    r"(please |ok(ay)?,? |jarvis,? )?(stop|cancel|abort|halt|enough|that'?s enough|never ?mind|hands off)"
+    r"(please |ok(ay)?,? |(?:buddy|jarvis),? )?(stop|cancel|abort|halt|enough|that'?s enough|never ?mind|hands off)"
     r"( it| that| this| the task| now| please)*[.!]*",
     re.I,
 )
@@ -402,15 +402,12 @@ class Brain:
         try:
             if re.fullmatch(r"\s*(?:please\s+)?(?:diagnos[ei](?: yourself| buddy| my setup)?|run (?:a )?(?:self[ -]?)?diagnostic|check your health)[.!?\s]*", text, re.I):
                 try:
-                    version = await self.client.version()
-                    caps = await self.client.model_capabilities()
-                    cap_text = ", ".join(caps) if caps is not None else "not reported by Ollama"
-                    reply = (f"Ollama is reachable (version {version}). Active model: {self.client.model}. "
-                             f"Reported capabilities: {cap_text}. Screen awareness is "
-                             f"{'on' if settings.screen_enabled else 'off'}. "
-                             "I can suggest repairs, and installations need your approval.")
+                    import auto_runtime
+
+                    report = await asyncio.to_thread(auto_runtime.verify_and_heal, self.client.host)
+                    reply = auto_runtime.spoken_report(report, self.client.model)
                 except Exception as exc:
-                    reply = f"I couldn't reach Ollama to complete the self-check: {exc}"
+                    reply = f"I couldn't finish the self-check: {exc}"
                 self._speak_now(reply, turn_id)
                 self._remember_exchange(text, reply)
                 bus.emit("reply_done", reply)
@@ -1138,7 +1135,7 @@ class Jarvis:
 
     def alert(self, title: str, text: str, speak: bool = True) -> None:
         """Proactive alert from a routine or the agents: spoken if the user is around (not in quiet hours),
-        otherwise a tray notification and JARVIS mentions it the next time they talk."""
+        otherwise a tray notification and Buddy mentions it the next time they talk."""
         from computer_use import _ms_since_input
         from routines import in_quiet_hours
         from swarm import WORKSPACE

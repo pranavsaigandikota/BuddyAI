@@ -22,7 +22,7 @@ UPLOAD_DIR = DATA_DIR / "phone_uploads"
 for _d in (MEDIA_DIR, UPLOAD_DIR):
     _d.mkdir(exist_ok=True)
 
-# Base64 JPEGs waiting to be attached to the next Brain turn (phone → JARVIS).
+# Base64 JPEGs waiting to be attached to the next Brain turn (phone → Buddy).
 _pending_images: list[str] = []
 
 

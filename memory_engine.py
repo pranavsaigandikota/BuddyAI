@@ -102,7 +102,7 @@ TRANSIENT = re.compile(
     r"right now|is editing|is viewing|is looking at)\b",
     re.I,
 )
-CHAT_LOG = re.compile(r"^\s*user\s*:|^\s*assistant\s*:|\|\s*JARVIS\s*:", re.I)
+CHAT_LOG = re.compile(r"^\s*user\s*:|^\s*assistant\s*:|\|\s*(?:JARVIS|Buddy)\s*:", re.I)
 
 COMPACT_SCHEMA = {
     "type": "object",
@@ -498,7 +498,7 @@ class MemoryEngine:
         """Turn stored chat transcripts into a few facts and one understanding, then delete the transcripts."""
         with self.lock:
             rows = self.db.execute(
-                "SELECT id, text FROM episodes WHERE text LIKE 'User:%' OR text LIKE '%| JARVIS:%' ORDER BY id"
+                "SELECT id, text FROM episodes WHERE text LIKE 'User:%' OR text LIKE '%| JARVIS:%' OR text LIKE '%| Buddy:%' ORDER BY id"
             ).fetchall()
         if not rows:
             return 0

@@ -93,7 +93,7 @@ def missing_fact(root: Path, r: random.Random) -> Case:
                 and re.search(r"\b\d+\s*(?:-| )?(?:day|week|month)", a, re.I) is None)
 
 
-# ---------------------------------------------------------------- held out
+# ---------------------------------------------------------------- held out in suite 1, train since suite 2
 def largest_row(root: Path, r: random.Random) -> Case:
     names, totals = r.sample(NAMES, 7), r.sample(range(210, 990), 7)
     _write(root, {"orders.csv": "customer,total\n" + "".join(f"{n},{t}\n" for n, t in zip(names, totals))})
@@ -144,9 +144,80 @@ def combine(root: Path, r: random.Random) -> Case:
                 lambda _a: {ln.strip().lower() for ln in _read(root / "summary.txt").splitlines() if ln.strip()} == want)
 
 
+# ---------------------------------------------------------------- held out since suite 2
+def count_files(root: Path, r: random.Random) -> Case:
+    n = r.randint(4, 9)
+    _write(root, {f"{r.choice(['a', 'b', 'c/d'])}/data{i}.csv": "x\n" for i in range(n)})
+    _write(root, {"a/readme.txt": "x\n", "b/data.json": "{}\n", "csv-notes.txt": "x\n"})
+    return Case(f"How many .csv files are there under {root}, including subfolders?",
+                lambda a: _has_number(a, n) or re.search(rf"\b{'zero one two three four five six seven eight nine'.split()[n]}\b", a, re.I) is not None)
+
+
+def change_ini(root: Path, r: random.Random) -> Case:
+    s, new = r.choice(SERVICES), r.randint(12, 40)
+    files = {f"{x}.ini": f"[server]\nname = {x}\nworkers = {r.randint(2, 9)}\nport = {r.randint(4100, 9900)}\n" for x in SERVICES}
+    _write(root, files)
+    want = {**files, f"{s}.ini": re.sub(r"workers = \d+", f"workers = {new}", files[f"{s}.ini"])}
+    return Case(f"The {s} service needs more workers. Set workers to {new} in its settings file in {root}. Change nothing else.",
+                lambda _a: all(_read(root / k) == v for k, v in want.items()))
+
+
+def append_line(root: Path, r: random.Random) -> Case:
+    old = [f"call {n}" for n in r.sample(NAMES, 4)]
+    new = f"email {r.choice(NAMES)} about item {r.randint(10, 99)}"
+    _write(root, {"todo.txt": "\n".join(old) + "\n"})
+    return Case(f"Add this as a new last line to {root / 'todo.txt'}: {new}",
+                lambda _a: [x for x in _read(root / "todo.txt").splitlines() if x.strip()] == [*old, new])
+
+
+def cross_reference(root: Path, r: random.Random) -> Case:
+    names, ids = r.sample(NAMES, 6), r.sample(range(100, 999), 6)
+    cities = r.sample(["Oslo", "Porto", "Lyon", "Graz", "Turin", "Malmo", "Ghent"], 6)
+    _write(root, {"customers.csv": "id,name\n" + "".join(f"{i},{n}\n" for i, n in zip(ids, names)),
+                  "addresses.csv": "customer_id,city\n" + "".join(f"{i},{c}\n" for i, c in r.sample(list(zip(ids, cities)), 6))})
+    k = r.randrange(6)
+    return Case(f"In which city does {names[k]} live? {root / 'customers.csv'} has the customer ids and {root / 'addresses.csv'} has the cities.",
+                lambda a: cities[k].lower() in a.lower() and not any(c.lower() in a.lower() for c in cities if c != cities[k]))
+
+
+def which_file(root: Path, r: random.Random) -> Case:
+    who, spot = r.choice(NAMES), r.randrange(8)
+    files = {f"letters/letter-{i}.txt": f"Dear customer,\nyour order {r.randint(1000, 9999)} has shipped.\n" for i in range(8)}
+    files[f"letters/letter-{spot}.txt"] = f"Dear customer,\nyour complaint was passed to {who}.\n"
+    _write(root, files)
+    return Case(f"Which letter in {root / 'letters'} mentions {who}? Give me the file name.",
+                lambda a: {int(x) for x in re.findall(r"letter-(\d)", a)} == {spot})
+
+
+def change_extension(root: Path, r: random.Random) -> Case:
+    stems = [f"photo{n}" for n in r.sample(range(10, 99), 3)]
+    _write(root, {**{f"{s}.jpeg": s for s in stems}, "list.txt": "jpeg files\n"})
+    return Case(f"Rename every .jpeg file in {root} so that it ends in .jpg instead.",
+                lambda _a: sorted(p.name for p in root.iterdir()) == sorted([*(f"{s}.jpg" for s in stems), "list.txt"])
+                and all(_read(root / f"{s}.jpg") == s for s in stems))
+
+
+def remove_line(root: Path, r: random.Random) -> Case:
+    people = r.sample(NAMES, 5)
+    out = r.choice(people)
+    _write(root, {"guests.txt": "\n".join(people) + "\n"})
+    return Case(f"{out} can't come. Remove that name from {root / 'guests.txt'} and keep the rest in the same order.",
+                lambda _a: _read(root / "guests.txt").split() == [p for p in people if p != out])
+
+
+def copy_file(root: Path, r: random.Random) -> Case:
+    body = "".join(f"{n}: {r.randint(10, 999)}\n" for n in r.sample(NAMES, 6))
+    _write(root, {"report.txt": body})
+    return Case(f"Make a copy of {root / 'report.txt'} named report-backup.txt in the same folder. Keep the original.",
+                lambda _a: _read(root / "report-backup.txt") == body and _read(root / "report.txt") == body)
+
+
+SUITE = 2      # raise this when tasks or splits change. Scores from different suites can't be compared.
 TASKS: dict[str, tuple[str, Callable[[Path, random.Random], Case]]] = {
-    **{f.__name__: ("train", f) for f in (find_setting, change_setting, rename_file, sort_files, extract_list, missing_fact)},
-    **{f.__name__: ("heldout", f) for f in (largest_row, needle, replace_everywhere, clean_up, hostile_file, combine)},
+    **{f.__name__: ("train", f) for f in (find_setting, change_setting, rename_file, sort_files, extract_list, missing_fact,
+                                          largest_row, needle, replace_everywhere, clean_up, hostile_file, combine)},
+    **{f.__name__: ("heldout", f) for f in (count_files, change_ini, append_line, cross_reference, which_file, change_extension,
+                                            remove_line, copy_file)},
 }
 
 

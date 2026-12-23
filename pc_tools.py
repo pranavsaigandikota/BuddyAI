@@ -62,6 +62,74 @@ DEEP_RESEARCH_NUDGE = """Not enough research yet ({steps} tool calls, {searches}
 
 FORMAT_PROMPT = "Format with Markdown: short headings, bullet lists, **bold** key terms. No horizontal rules or block quotes."
 
+LONG_TASK_ROUNDS = 80
+_FILE_RE = re.compile(r"(?<![\w./\\:-])((?:[\w-]+[/\\])*[\w-]+\.(?:md|txt|csv|tsv|json|jsonl|ya?ml|toml|ini|py|js|ts|html|css|sql|ps1|sh|png|svg|xml|log))\b", re.I)
+
+
+def is_long_task(text: str) -> bool:
+    """A request with at least four numbered steps."""
+    return len(re.findall(r"^\s*\d{1,2}[.)]\s+\S", text or "", re.M)) >= 4
+
+
+def _job_folder(text: str) -> Path:
+    return next((p for p in _existing_paths(text) if p.is_dir()), DEFAULT_WORK_DIR)
+
+
+_LENGTH_RE = re.compile(r"(?:at least|minimum(?: of)?|min\.?|>=|\u2265|over|more than)\s*(\d{2,5})\s*words|(\d{2,5})\s*(?:\+|or more)\s*words|(\d{2,5})\s*words\s*(?:or more|minimum|min\b)|(\d{2,5})\s*(?:-|\u2013|to)\s*\d{2,5}\s*words", re.I)
+
+
+def short_files(text: str) -> list[str]:
+    """Files that are shorter than the length the request asks for, such as "report.md (400+ words)"."""
+    folder, found = _job_folder(text), []
+    for line in (text or "").splitlines():
+        want, names = _LENGTH_RE.search(line), _FILE_RE.findall(line)
+        if not want or not names:
+            continue
+        f, need = folder / names[0], int(next(g for g in want.groups() if g))
+        if f.is_file():
+            have = len(f.read_text(encoding="utf-8", errors="replace").split())
+            if have < need:
+                found.append(f"{names[0]} has {have} words but should have at least {need}")
+    return found
+
+
+def missing_files(text: str) -> list[str]:
+    """Files the request names that do not exist, looked up in the folder it names or in the work folder."""
+    folder = _job_folder(text)
+    names = dict.fromkeys(m.replace("\\", "/") for m in _FILE_RE.findall(text or ""))
+    return [n for n in names if not (folder / n).exists()]
+
+
+def trim_old_results(msgs: list[dict], keep_last: int = 6) -> int:
+    """Shorten long tool results and file contents from earlier rounds in place. The request and recent steps stay whole."""
+    saved = 0
+    for m in msgs[2:-keep_last]:
+        if m.get("role") == "tool" and len(m.get("content") or "") > 500:
+            saved += len(m["content"]) - 300
+            m["content"] = m["content"][:300] + "\n[Shortened to save room. Run the tool again if you need the rest.]"
+        for call in m.get("tool_calls") or []:
+            args = (call.get("function") or {}).get("arguments")
+            for k, v in (args.items() if isinstance(args, dict) else ()):
+                if isinstance(v, str) and len(v) > 500:
+                    saved += len(v) - 200
+                    args[k] = v[:200] + " [shortened]"
+        m.pop("thinking", None)
+    return saved
+
+
+def calls_in_text(text: str, allowed: set[str]) -> list[dict]:
+    """Tool calls a model wrote as plain JSON instead of using the tool interface. Only whole-reply calls to known tools count."""
+    body = re.sub(r"^```(?:json)?\s*|\s*```$|</?tool_call>", "", (text or "").strip()).strip()
+    if not body.startswith("{") or '"arguments"' not in body and '"parameters"' not in body:
+        return []
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return []
+    args = data.get("arguments", data.get("parameters"))
+    return [{"function": {"name": data["name"], "arguments": args}}] if data.get("name") in allowed and isinstance(args, dict) else []
+
+
 TOOL_NUDGE = ("You have not used a tool yet, and the path in my request exists on this PC. Use your tools now to do it or to look "
               "it up. Answer only from what the tools return.")
 
@@ -69,17 +137,23 @@ _PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\n\"<>|*?]+")
 
 
 def names_existing_path(text: str) -> bool:
-    """True when the text contains a path that exists on this PC. Trailing words are dropped until one matches."""
+    return bool(_existing_paths(text))
+
+
+def _existing_paths(text: str) -> list[Path]:
+    """Paths in the text that exist on this PC. Trailing words are dropped until one matches."""
+    found = []
     for hit in _PATH_RE.findall(text or "")[:5]:
         words = hit.split(" ")
         for end in range(len(words), max(0, len(words) - 12), -1):
             candidate = " ".join(words[:end]).rstrip(" .,;:!?'\")")
             try:
                 if len(candidate) > 3 and os.path.exists(candidate):
-                    return True
+                    found.append(Path(candidate))
+                    break
             except (OSError, ValueError):
                 continue
-    return False
+    return found
 
 
 WEAK_PC_CONTROL_PROMPT = """Weak-PC computer control mode (no usable GPU):
@@ -105,7 +179,10 @@ TOOLS = [
         {"path": _S, "start_line": {"type": "integer"}}, ["path"]),
     _fn("write_file", "Create or overwrite a file on this PC with the given text content (creates parent folders automatically).",
         {"path": _S, "content": _S}, ["path", "content"]),
-    _fn("edit_file", "Replace an exact piece of text in a file on this PC with new text.",
+    _fn("set_value", "Change one setting in a .json, .ini, .cfg, .conf, .env, .toml or .yaml file and leave the rest as it is. For nested JSON use "
+        "dots in the key, such as backup.keep.", {"path": _S, "key": _S, "value": _S}, ["path", "key", "value"]),
+    _fn("edit_file", "Replace an exact piece of text in a file on this PC with new text. If path is a folder or a wildcard such as "
+        "C:\\folder\\*.txt, it replaces the text everywhere in all matching files, including subfolders.",
         {"path": _S, "old_text": _S, "new_text": _S}, ["path", "old_text", "new_text"]),
     _fn("move_path", "Move or rename a file or folder on this PC. The source may use a wildcard such as C:\\folder\\*.log to move "
         "several files into a destination folder, which is created if needed.",
@@ -114,7 +191,7 @@ TOOLS = [
         "only the files that match.", {"path": _S}, ["path"]),
     _fn("find_files", "Find files or folders by name (wildcards allowed, e.g. *.py or *report*) under a folder, "
         "the user's home folder by default.", {"name": _S, "folder": _S}, ["name"]),
-    _fn("search_text", "Search inside the text files under a folder for a word or phrase.", {"query": _S, "folder": _S},
+    _fn("search_text", "Search inside the text files under a folder for a word, phrase or regular expression.", {"query": _S, "folder": _S},
         ["query", "folder"]),
     _fn("run_powershell", "Run any PowerShell command on this PC and get its output (scripts, git, npm, python, system tasks, etc.).",
         {"command": _S, "cwd": _S}, ["command"]),
@@ -382,6 +459,7 @@ def describe(name: str, args: dict) -> str:
         "read_file": f"Reading {short}",
         "write_file": f"Writing {short}",
         "edit_file": f"Editing {short}",
+        "set_value": f"Changing {args.get('key', 'a setting')} in {short}",
         "move_path": f"Moving {short}",
         "delete_path": f"Deleting {short}",
         "find_files": f"Finding {args.get('name', '')}",
@@ -483,6 +561,20 @@ def read_file(path: str, start_line: int = 1) -> str:
     return f"{p}\n" + "\n".join(out) + more
 
 
+def _syntax_note(p: Path, text: str) -> str:
+    """A warning when a file that was just written cannot be parsed, so the model can fix it straight away."""
+    try:
+        if p.suffix.lower() == ".py":
+            compile(text, p.name, "exec", dont_inherit=True, flags=0x400)      # parse only, nothing runs
+        elif p.suffix.lower() == ".json" and text.strip():
+            json.loads(text)
+    except SyntaxError as e:
+        return f" Warning: it has a syntax error on line {e.lineno}: {e.msg}. Fix it."
+    except ValueError as e:
+        return f" Warning: it is not valid: {e}. Fix it."
+    return ""
+
+
 def _write_or_restore(p: Path, text: str) -> None:
     """Write a file, putting the old content back if the write fails part way, for example on a full disk."""
     before = p.read_bytes() if p.is_file() else None
@@ -505,12 +597,70 @@ def write_file(path: str, content: str) -> str:
     if p.read_text(encoding="utf-8") != content.replace("\r\n", "\n").replace("\r", "\n"):
         return f"Verification failed after writing {p}."
     gate.undo_mgr.record_post_state(op_id, p)
-    return f"Verified {len(content):,} characters written to {p}."
+    return f"Verified {len(content):,} characters written to {p}.{_syntax_note(p, content)}"
+
+
+def _broken_syntax(p: Path, before: str, after: str) -> str:
+    """Why an edit would leave a JSON file unreadable, or an empty string."""
+    if p.suffix.lower() != ".json":
+        return ""
+    try:
+        json.loads(before)
+    except ValueError:
+        return ""                                    # it was not plain JSON to begin with
+    try:
+        json.loads(after)
+    except ValueError as e:
+        return str(e)
+    return ""
+
+
+def _files_containing(p: Path, text: str) -> list[Path]:
+    """Text files that an edit of a folder or wildcard path would change."""
+    root, pattern = (p, "*") if p.is_dir() else (p.parent, p.name.lower())
+    found = []
+    if not text or not root.is_dir():
+        return found
+    for folder, _dirs, names in _walk(root, time.monotonic() + 15):
+        for n in sorted(names):
+            f = folder / n
+            try:
+                if fnmatch.fnmatch(n.lower(), pattern) and f.stat().st_size <= 2_000_000 and text in f.read_bytes().decode("utf-8"):
+                    found.append(f)
+            except (OSError, UnicodeDecodeError):
+                continue
+    return found
+
+
+def _is_group(p: Path) -> bool:
+    return p.is_dir() or (any(c in p.name for c in "*?") and not p.exists())
+
+
+MAX_GROUP_EDIT = 200
 
 
 def edit_file(path: str, old_text: str, new_text: str) -> str:
     from safety_gate import gate
     p = _path(path)
+    if _is_group(p):
+        files = _files_containing(p, old_text)
+        if not files:
+            return f"Could not find that exact text in any file under {p}. {_nearby(p / '_' if p.is_dir() else p)}"
+        if len(files) > MAX_GROUP_EDIT:
+            return f"Action withheld. {len(files)} files contain that text. Choose a smaller folder."
+        done = []
+        for f in files:
+            before = f.read_bytes().decode("utf-8").replace("\r\n", "\n")
+            after = before.replace(old_text, new_text)
+            problem = _broken_syntax(f, before, after)
+            if problem:
+                done.append(f"Action withheld for {f}: the result would not be valid JSON ({problem}).")
+                continue
+            op_id = gate.undo_mgr.snapshot("edit_file", f)
+            _write_or_restore(f, after)
+            gate.undo_mgr.record_post_state(op_id, f)
+            done.append(f"Verified update to {f}." if f.read_text(encoding="utf-8") == after else f"Verification failed after editing {f}.")
+        return "\n".join(done)
     if not p.is_file():
         return f"File not found: {p}. {_nearby(p)}"
     text = p.read_text(encoding="utf-8", errors="replace")
@@ -518,13 +668,68 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
         why = "old_text was empty" if not old_text else "Could not find the exact old_text"
         shown = f"The file contains:\n{text[:1500]}" if len(text) <= 1500 else "Read the file first."
         return f"Could not edit {p}. {why}. Copy old_text exactly from the file. {shown}"
-    op_id = gate.undo_mgr.snapshot("edit_file", p)
     updated = text.replace(old_text, new_text, 1)
+    problem = _broken_syntax(p, text, updated)
+    if problem:
+        shown = f" The file still contains:\n{text[:1500]}" if len(text) <= 1500 else ""
+        return f"Could not edit {p}. The result would not be valid JSON ({problem}), so nothing was changed. Use set_value for settings.{shown}"
+    op_id = gate.undo_mgr.snapshot("edit_file", p)
     _write_or_restore(p, updated)
     if p.read_text(encoding="utf-8") != updated.replace("\r\n", "\n").replace("\r", "\n"):
         return f"Verification failed after editing {p}."
     gate.undo_mgr.record_post_state(op_id, p)
-    return f"Verified update to {p}."
+    return f"Verified update to {p}.{_syntax_note(p, updated)}"
+
+
+def _like(old: str, new: str) -> str:
+    """``new`` written in the quoting style of ``old``."""
+    quote = old[:1] if old[:1] in "\"'" and old[-1:] == old[:1] and len(old) > 1 else ""
+    return f"{quote}{new.strip(chr(34) + chr(39))}{quote}"
+
+
+def set_value(path: str, key: str, value: str) -> str:
+    p = _path(path)
+    if not p.is_file():
+        return f"File not found: {p}. {_nearby(p)}"
+    text, key = p.read_text(encoding="utf-8"), str(key).strip()
+    if p.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+        except ValueError as e:
+            return f"Could not read {p} as JSON: {e}"
+        spot, parts = data, [key] if isinstance(data, dict) and key in data else key.split(".")
+        for part in parts[:-1]:
+            spot = spot.get(part) if isinstance(spot, dict) else None
+        if not isinstance(spot, dict) or parts[-1] not in spot:
+            keys = ", ".join(map(str, data)) if isinstance(data, dict) else "a list"
+            return f"Could not find the setting {key} in {p}. It has: {keys}."
+        old = spot[parts[-1]]
+        if isinstance(old, str):
+            new = value if isinstance(value, str) else json.dumps(value)
+        else:
+            try:
+                new = json.loads(value) if isinstance(value, str) else value
+            except ValueError:
+                new = value
+        # Change only the value's own text when it is unambiguous, so the file keeps its formatting.
+        pattern = re.compile(rf"({re.escape(json.dumps(parts[-1]))}\s*:\s*){re.escape(json.dumps(old, ensure_ascii=False))}(?=\s*[,}}\]\n])")
+        spot[parts[-1]] = new
+        if not isinstance(old, (dict, list)) and len(pattern.findall(text)) == 1:
+            updated = pattern.sub(lambda m: m[1] + json.dumps(new, ensure_ascii=False), text)
+        else:
+            updated = json.dumps(data, indent=2, ensure_ascii=False) + ("\n" if text.endswith("\n") else "")
+        if json.loads(updated) != data:
+            return f"Could not change {key} in {p} safely, so nothing was changed."
+    else:
+        pattern = re.compile(rf"^(\s*(?:export\s+)?{re.escape(key)}\s*[=:]\s*)([^\r\n#;]*?)([ \t]*(?:[#;][^\r\n]*)?)$", re.M)
+        hits = pattern.findall(text)
+        if len(hits) != 1:
+            why = "Could not find" if not hits else f"Found {len(hits)} settings named"
+            return f"{why} {key} in {p}, so nothing was changed. The file contains:\n{text[:1500]}"
+        updated = pattern.sub(lambda m: m[1] + _like(m[2], str(value)) + m[3], text)
+    if updated == text:
+        return f"{key} in {p} already has that value."
+    return write_file(str(p), updated).replace(f"{len(updated):,} characters written to", f"{key} = {value} in")
 
 
 def move_path(source: str, destination: str) -> str:
@@ -599,6 +804,9 @@ def delete_path(path: str, whole_folder: bool = False) -> str:
 
 def find_files(name: str, folder: str = "") -> str:
     root = _path(folder) if folder else DEFAULT_WORK_DIR
+    name = re.sub(r"^\^|\$$", "", name).replace("\\.", ".").replace(".*", "*") if re.search(r"\\\.|\.\*|\$$", name) else name
+    if re.fullmatch(r"\.\w+", name):
+        name = f"*{name}"
     pattern = name if any(c in name for c in "*?[") else f"*{name}*"
     hits, deadline = [], time.monotonic() + 12
     for dirpath, dirnames, filenames in _walk(root, deadline):
@@ -607,13 +815,40 @@ def find_files(name: str, folder: str = "") -> str:
                 hits.append(str(dirpath / n) + ("\\" if n in dirnames else ""))
         if len(hits) >= 80:
             break
-    return "\n".join(hits[:80]) if hits else f"No matches for {name} under {root}. {_nearby(root / '_')}"
+    if hits:
+        return "\n".join(hits[:80])
+    inside = "" if any(c in name for c in "*?[") or len(name) < 4 else search_text(name, str(root))
+    if inside and not inside.startswith("No matches"):
+        return f"No file is named {name}, but these files contain that text:\n{inside}"
+    return f"No matches for {name} under {root}, in names or contents. {_nearby(root / '_')}"
 
 
 def search_text(query: str, folder: str) -> str:
     root = _path(folder)
-    needle, hits, deadline = query.lower(), [], time.monotonic() + 15
-    for dirpath, _dirs, filenames in _walk(root, deadline):
+    if not root.exists():
+        return f"Not found: {root}. {_nearby(root)}"
+    lowered = query.lower()
+    hits = _search(root, lambda line: lowered in line.lower())
+    if hits:
+        return "\n".join(hits)
+    how = ""
+    if re.search(r"[\\\[\](){}|^$*+?]", query) and not re.search(r"\([^()]*(?:[+*}|])[^()]*\)[+*{]", query):    # repeated groups can hang
+        try:
+            rx = re.compile(query, re.I)
+            hits, how = _search(root, lambda line: rx.search(line[:500]) is not None), ""
+        except re.error:
+            pass
+    else:
+        words = {w for w in re.findall(r"\w{4,}", lowered)}
+        if len(words) > 1:
+            hits, how = _search(root, lambda line: all(w in line.lower() for w in words)), "No exact match, but these lines have all the words:\n"
+    return how + "\n".join(hits) if hits else f"No matches for \u201c{query}\u201d under {root}. {_nearby(root / '_' if root.is_dir() else root)}"
+
+
+def _search(root: Path, matches) -> list[str]:
+    """Lines under a folder, or in one file, for which ``matches`` is true."""
+    hits, deadline = [], time.monotonic() + 15
+    for dirpath, _dirs, filenames in ([(root.parent, [], [root.name])] if root.is_file() else _walk(root, deadline)):
         for n in filenames:
             f = dirpath / n
             try:
@@ -621,13 +856,13 @@ def search_text(query: str, folder: str) -> str:
                     continue
                 with f.open("r", encoding="utf-8", errors="ignore") as fh:
                     for i, line in enumerate(fh, 1):
-                        if needle in line.lower():
+                        if matches(line):
                             hits.append(f"{f}:{i}: {line.strip()[:200]}")
                             if len(hits) >= 60:
-                                return "\n".join(hits)
+                                return hits
             except OSError:
                 continue
-    return "\n".join(hits) if hits else f"No matches for \u201c{query}\u201d under {root}"
+    return hits
 
 
 def run_powershell(command: str, cwd: str = "") -> str:
@@ -745,7 +980,7 @@ def check_build_iteration(session_id: str, addressed_comment_ids: list[str] | No
 
 
 _RUN = {
-    "list_folder": list_folder, "read_file": read_file, "write_file": write_file, "edit_file": edit_file,
+    "list_folder": list_folder, "read_file": read_file, "write_file": write_file, "edit_file": edit_file, "set_value": set_value,
     "move_path": move_path, "delete_path": delete_path, "find_files": find_files, "search_text": search_text,
     "run_powershell": run_powershell, "open_app_or_url": open_app_or_url,
     "web_search": web_search, "read_webpage": read_webpage,
@@ -792,6 +1027,10 @@ def needs_approval(name: str, args: dict, user_text: str = "") -> str:
             return f"Delete this whole folder and the {count} files in it:\n{p}"
         files = _matches(p)
         return "Delete:\n" + "\n".join(str(f) for f in (files or [p]))
+    if name == "edit_file" and _is_group(_path(str((args or {}).get("path") or "."))):
+        files = _files_containing(_path(str(args.get("path") or ".")), str(args.get("old_text") or ""))
+        return (f"Replace \u201c{args.get('old_text', '')}\u201d with \u201c{args.get('new_text', '')}\u201d in {len(files)} files:\n"
+                + "\n".join(str(f) for f in files[:MAX_GROUP_EDIT]))
     return f"Confirm {name}:\n{json.dumps(args or {}, ensure_ascii=False, indent=2)}"
 
 
@@ -835,8 +1074,8 @@ def run(
         args,
         user_text=user_text or ("approved" if approve is not None else ""),
         provenance=prov,
-        # For a deletion, show the files it will remove rather than the raw arguments.
-        approve_cb=((lambda _summary: approve(action)) if name == "delete_path" else approve) if action else None,
+        # Show the files a deletion or a wide edit will touch rather than the raw arguments.
+        approve_cb=((lambda _summary: approve(action)) if name in ("delete_path", "edit_file") else approve) if action else None,
         source="workspace",
     )
     if not allowed:

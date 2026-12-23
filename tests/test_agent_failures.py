@@ -135,3 +135,80 @@ def test_a_full_disk_keeps_the_old_file(tmp_path, monkeypatch):
     assert "No space left" in pc_tools.run("write_file", {"path": str(f), "content": "longer text"}, **ok)
     pc_tools.run("write_file", {"path": str(tmp_path / "new.txt"), "content": "longer text"}, **ok)
     assert f.read_bytes() == b"precious" and not (tmp_path / "new.txt").exists()
+
+
+def test_a_long_job_continues_until_the_files_exist(play, tmp_path, monkeypatch):
+    monkeypatch.setattr(pc_tools, "DEFAULT_WORK_DIR", tmp_path)
+    ask = "Do this:\n1. Look around\n2. Write a.md\n3. Write sub/b.py\n4. Report"
+    out, bodies = play(ask, [_say("All done!"), _call("write_file", path=str(tmp_path / "a.md"), content="x"), _say("All done!"),
+                             _call("write_file", path=str(tmp_path / "sub/b.py"), content="x = 1"), _say("Finished for real.")])
+    assert "Finished for real" in out and len(bodies) == 5
+    assert "a.md, sub/b.py" in bodies[1]["messages"][-1]["content"] and "exist yet: sub/b.py." in bodies[3]["messages"][-1]["content"]
+
+
+def test_a_long_job_gives_up_when_reminders_do_not_help(play, tmp_path, monkeypatch):
+    monkeypatch.setattr(pc_tools, "DEFAULT_WORK_DIR", tmp_path)
+    _out, bodies = play("1. a\n2. b\n3. c\n4. Write z.md", [_say("Done.")])
+    assert len(bodies) == 5
+
+
+def test_old_results_are_shortened_before_the_context_is_full(play, tmp_path, monkeypatch):
+    serial = iter(range(100))
+    (tmp_path / "big.txt").write_text("word " * 2000, encoding="utf-8")
+    reads = [[{**_call("read_file", path=str(tmp_path / "big.txt"), start_line=n)[0], "prompt_eval_count": 10 ** 6}] for n in "111111111"]
+    monkeypatch.setattr(pc_tools, "run", lambda *_a, **_k: f"{next(serial)} " + "word " * 2000)
+    ask = "1. a\n2. b\n3. c\n4. d"
+    _out, bodies = play(ask, [*reads, _say("ok")])
+    tools = [m for m in bodies[-1]["messages"] if m["role"] == "tool"]
+    assert len(tools[0]["content"]) < 500 < len(tools[-1]["content"]) and bodies[-1]["messages"][1]["content"] == ask
+
+
+def test_broken_python_is_reported_when_it_is_written(tmp_path):
+    ok = {"approve": lambda _a: True, "user_text": "write"}
+    assert "syntax error on line 2" in pc_tools.run("write_file", {"path": str(tmp_path / "a.py"), "content": "x = 1\ndef f(:\n"}, **ok)
+    assert "Warning" not in pc_tools.run("write_file", {"path": str(tmp_path / "b.py"), "content": "print('hi')\n"}, **ok)
+
+
+def test_an_unreadable_reply_is_retried_a_few_times(play):
+    bad = cloud_brain.ReplyError("error parsing tool call")
+    out, bodies = play("hello", [bad, _say("Recovered.")])
+    assert "Recovered." in out and "could not be read" in bodies[1]["messages"][-1]["content"]
+    out, bodies = play("hello", [bad])
+    assert "error parsing tool call" in out and len(bodies) == 4
+
+
+def test_ollama_errors_keep_their_reason(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    def fail(code, body):
+        def opener(*_a, **_k):
+            raise urllib.error.HTTPError("http://x", code, "bad", {}, io.BytesIO(body))
+        monkeypatch.setattr(urllib.request, "urlopen", opener)
+    fail(500, b'{"error": "error parsing tool call: invalid character"}')
+    with pytest.raises(cloud_brain.ReplyError, match="invalid character"):
+        list(cloud_brain._local_stream({"model": "x"}))
+    fail(404, b'{"error": "model \'x\' not found"}')
+    with pytest.raises(RuntimeError, match="not found") as e:
+        list(cloud_brain._local_stream({"model": "x"}))
+    assert not isinstance(e.value, cloud_brain.ReplyError)
+
+
+def test_a_loop_of_several_steps_is_pointed_out(play, tmp_path, monkeypatch):
+    monkeypatch.setattr(pc_tools, "DEFAULT_WORK_DIR", tmp_path)
+    (tmp_path / "x.txt").write_text("x", encoding="utf-8")
+    cycle = [_call("read_file", path=str(tmp_path / "x.txt")), _call("list_folder", path=str(tmp_path))]
+    _out, bodies = play("1. a\n2. b\n3. c\n4. Write z.md", [*cycle * 3, _say("ok")])
+    results = [m["content"] for m in bodies[6]["messages"] if m["role"] == "tool"]
+    assert "Do not repeat" not in "".join(results[:4]) and "3 times" in results[4] and "Create z.md now" in results[5]
+
+
+def test_a_requested_length_is_counted(play, tmp_path, monkeypatch):
+    monkeypatch.setattr(pc_tools, "DEFAULT_WORK_DIR", tmp_path)
+    ask = "1. Look\n2. Think\n3. Write a.md (at least 20 words)\n4. Write b.md, 10+ words"
+    path = str(tmp_path / "a.md")
+    (tmp_path / "b.md").write_text("w " * 10, encoding="utf-8")
+    _out, bodies = play(ask, [_call("write_file", path=path, content="too short"), _say("Done."),
+                              _call("write_file", path=path, content="word " * 25), _say("Done now.")])
+    assert "a.md has 2 words but should have at least 20" in bodies[2]["messages"][-1]["content"] and len(bodies) == 4

@@ -1,4 +1,4 @@
-"""Computer-use agent: JARVIS operates the PC itself, step by step, with its own on-screen cursor.
+"""Computer-use agent: Buddy operates the PC itself, step by step, with its own on-screen cursor.
 
 Loop (one action per step, max ``AGENT.max_steps``):
   screenshot of the work monitor -> qwen3-vl picks ONE action as JSON (coordinates normalised
@@ -47,7 +47,7 @@ UIA_PRESSABLE = {
 }
 BROWSER_WORDS = re.compile(r"\b(browser|chrome|google|edge|brave|firefox|opera|vivaldi|arc|web)\b", re.I)
 BROWSERS = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe"}
-# Never clicked, whatever the goal says: JARVIS only reads and prepares; anything that reaches other
+# Never clicked, whatever the goal says: Buddy only reads and prepares; anything that reaches other
 # people, spends money or destroys data is left to the user. (Model-labelled target.)
 _BTN = r"(?: (?:button|icon|link|now|it))?\s*$"
 BLOCKED_TARGET = re.compile(
@@ -58,7 +58,7 @@ BLOCKED_TARGET = re.compile(
     rf"|^\s*(post|share|comment|like|follow|subscribe|accept|decline|remove|save){_BTN}",
     re.I,
 )
-BLOCK_NOTE = ("refused: JARVIS never sends, posts, shares, buys, deletes or changes anything that affects other "
+BLOCK_NOTE = ("refused: Buddy never sends, posts, shares, buys, deletes or changes anything that affects other "
               "people; it only reads and prepares. Skip that step and continue, or finish with done.")
 # The REAL label of the control under the pointer (DOM text / accessibility name), not the model's description.
 # Mirrored in swarm.GUARD_JS for web pages.
@@ -75,7 +75,7 @@ CHECKOUT_URL = re.compile(
     re.I,
 )
 
-OPERATOR_PROMPT = """You are JARVIS operating a Windows PC for the user. Each step you see a fresh screenshot plus the log of what you already did. Reply with JSON describing exactly ONE next action.
+OPERATOR_PROMPT = """You are Buddy operating a Windows PC for the user. Each step you see a fresh screenshot plus the log of what you already did. Reply with JSON describing exactly ONE next action.
 
 Coordinates: "x" and "y" are the centre of the target in the screenshot, normalised to 0-1000 (0,0 = top-left, 1000,1000 = bottom-right).
 
@@ -105,7 +105,7 @@ Rules:
 - For any reference, use only Google search, Google Images, or YouTube. Do not open other links from the results.
 - For a picture, open the Google Images preview and right-click the displayed image. Choose Save image as, select a distinct local filename in Downloads, and confirm with Enter in the Windows file dialog. Report the full saved path after the browser confirms the download.
 - For a video, open YouTube search or the watch URL only. Do not click Download and do not leave YouTube. Report the watch URL. The local save turns that URL into an MP4 or MP3.
-- Never interact with the JARVIS panel. Never type passwords or guess personal data.
+- Never interact with the Buddy panel. Never type passwords or guess personal data.
 - Stop with done as soon as the goal is met; don't do extra things the user didn't ask for."""
 
 ACTION_SCHEMA = {
@@ -495,7 +495,7 @@ class ComputerAgent:
             if not allowed:
                 return f"blocked: {reason}"
         if kind == "type" and re.match(
-            r"\s*(?:hey[\s,]+jarvis|(?:please\s+)?take control of (?:my|the|your|the user.s) screen)\b",
+            r"\s*(?:hey[\s,]+(?:buddy|jarvis)|(?:please\s+)?take control of (?:my|the|your|the user.s) screen)\b",
             a.get("text") or "", re.I,
         ) and not re.search(r"\b(?:type|write|transcribe|quote)\b", self.goal, re.I):
             return "refused: execute the screen-control instruction directly; for web searches use open_url"
@@ -523,7 +523,7 @@ class ComputerAgent:
         if kind in {"click", "double_click", "right_click", "scroll"} or (kind == "type" and "x" in a):
             px, py = mon.to_px(a["x"], a["y"])
             if self._is_own_window(px, py):
-                return "refused: that's the JARVIS panel"
+                return "refused: that's the Buddy panel"
             refusal = self._risky_click(px, py, a)
             if refusal:
                 return refusal

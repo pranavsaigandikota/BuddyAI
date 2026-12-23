@@ -1,4 +1,4 @@
-"""JARVIS studio: turns an idea into a short animated Blender film with a team of short-lived sub-agents.
+"""Buddy studio: turns an idea into a short animated Blender film with a team of short-lived sub-agents.
 
 Pipeline (each agent is created for its job and discarded when it's done):
   Director      idea -> logline, characters, location, props, story beats     (skills/studio/director.md)
@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from config import documents_dir
 from core import bus
 
 log = logging.getLogger("jarvis.studio")
@@ -33,7 +34,7 @@ log = logging.getLogger("jarvis.studio")
 ROOT = Path(__file__).resolve().parent
 KIT = ROOT / "blender_kit" / "studio_blender.py"
 SKILLS = ROOT / "skills" / "studio"
-CREATIONS = Path.home() / "Documents" / "JARVIS" / "creations"
+CREATIONS = documents_dir() / "creations"
 MAX_BLENDERS = 2  # parallel Blender renders (GPU memory is shared with the local LLM)
 
 
@@ -237,7 +238,7 @@ class Studio:
                 j.unlink(missing_ok=True)
             secs = sum(s["seconds"] for s in shots) + 2.5
             result = StudioResult("done", f"Your film \u201c{story['title']}\u201d is ready: {len(clips) - 1} shots, about {secs:.0f} seconds. "
-                                          f"{story['logline']} It's in Documents, JARVIS, creations. Say \u201cplay it\u201d to watch.",
+                                          f"{story['logline']} It's in your creations folder. Say \u201cplay it\u201d to watch.",
                                   [None] * len(shots), str(final))
             log.info("studio done in %.0fs: %s", time.perf_counter() - t0, final)
         except asyncio.CancelledError:

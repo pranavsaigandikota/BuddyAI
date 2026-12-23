@@ -1,4 +1,4 @@
-"""Walk the Govee bulb through JARVIS's states (fake voice levels), then restore it.
+"""Walk the Govee bulb through Buddy's states (fake voice levels), then restore it.
 
     python scripts/light_demo.py            # full demo (~20 s)
     python scripts/light_demo.py --glow     # pretend the bulb is unreachable (prints the fallback frames)

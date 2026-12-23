@@ -1,6 +1,6 @@
-"""Teach mode: the user shows JARVIS a browser workflow once; it becomes a reusable skill.
+"""Teach mode: the user shows Buddy a browser workflow once; it becomes a reusable skill.
 
-JARVIS opens a window of the agents' browser (same signed-in profile) and records what the user does
+Buddy opens a window of the agents' browser (same signed-in profile) and records what the user does
 there: pages opened, what was clicked (by its visible label), what was typed into which field, Enter.
 Password and payment fields are never recorded. When the user says "done teaching" (or closes the
 window), the model turns the recording into a named skill with inputs and steps (skills.py); agents
@@ -62,7 +62,7 @@ SKILL_PROMPT = """Turn this recording of the user doing something in a web brows
 - steps: imperative steps for the agent, referencing visible labels in quotes, using {{input name}} placeholders for the inputs; skip accidental clicks and dead ends; end with what to read/report.
   SHORTCUT: if a recorded URL already contains what the user typed or chose (e.g. ...?query=python&sort=byPopularity), replace the clicking/typing steps with one step 'Go to <that URL>' (with the {{input}} placeholder in place of the typed value): it's faster and more reliable than clicking.
 
-The skill must stop BEFORE anything that sends, replies, posts, buys, pays, orders or books: drop those steps and end with "Stop here; the user does the final step themselves." (JARVIS is read-only and is blocked from those buttons anyway.)
+The skill must stop BEFORE anything that sends, replies, posts, buys, pays, orders or books: drop those steps and end with "Stop here; the user does the final step themselves." (Buddy is read-only and is blocked from those buttons anyway.)
 Never include passwords. If a step only signs in, write "If a sign-in page appears, stop and ask the user to sign in"."""
 
 SKILL_SCHEMA = {
@@ -159,7 +159,7 @@ class Teacher:
         try:
             await self.page.evaluate(
                 "() => (window.__jarvisUser = true) && window.__jarvisCursor && window.__jarvisCursor(14, 14, "
-                "'\u25cf JARVIS is learning \u2013 show me, then say \"done teaching\"', '#ff5c5c', false)")
+                "'\u25cf Buddy is learning \u2013 show me, then say \"done teaching\"', '#ff5c5c', false)")
         except Exception:
             pass
 

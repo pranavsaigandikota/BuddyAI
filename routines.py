@@ -7,7 +7,7 @@
 
 Scheduled jobs run quietly (invisible browser, no pop-ups) and leave one job slot free for the user.
 Alerts are spoken when the user is around and it isn't quiet hours; otherwise they're shown in the tray
-and JARVIS mentions them the next time the user talks to it. Stored in data/routines.json.
+and Buddy mentions them the next time the user talks to it. Stored in data/routines.json.
 """
 from __future__ import annotations
 
@@ -335,7 +335,7 @@ class Scheduler:
 
     # ---------------------------------------------------------- loop
     async def loop(self) -> None:
-        await asyncio.sleep(30)  # let JARVIS finish booting
+        await asyncio.sleep(30)  # let Buddy finish booting
         while True:
             try:
                 self._tick()

@@ -1,4 +1,4 @@
-"""Phone ↔ JARVIS text channel (Tailscale-bound HTTP + WebSocket).
+"""Phone ↔ Buddy text channel (Tailscale-bound HTTP + WebSocket).
 
 Bind only to the Tailscale interface IP (or 127.0.0.1 for dry-run). Auth via shared
 token. Inbound texts → ``jarvis.brain.submit(..., "phone")``; replies stream over WS
@@ -100,7 +100,7 @@ def resolve_bind_host() -> tuple[str, str | None]:
         return "0.0.0.0", "Bound on all interfaces (JARVIS_PHONE_CHAT_ALLOW_ALL=1); Tailscale not detected."
     return "127.0.0.1", (
         "Tailscale not installed or not connected — phone chat bound to 127.0.0.1 only (local dry-run). "
-        "Install Tailscale on PC + phone, sign into the same tailnet, then restart JARVIS."
+        "Install Tailscale on PC + phone, sign into the same tailnet, then restart Buddy."
     )
 
 
@@ -310,7 +310,7 @@ def build_app(send_text: Callable[[str], None], ready_check: Callable[[], bool])
     from safety_gate import gate
     from wake_lan import send_wol, wol_report, parse_mac_arg
 
-    app = FastAPI(title="JARVIS Phone Chat", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Buddy Phone Chat", docs_url=None, redoc_url=None)
 
     def _notify_approval(req) -> None:
         _broadcast("approval_request", {
@@ -336,7 +336,7 @@ def build_app(send_text: Callable[[str], None], ready_check: Callable[[], bool])
     async def index():
         if HTML_PATH.is_file():
             return HTMLResponse(HTML_PATH.read_text(encoding="utf-8"))
-        return HTMLResponse("<h1>JARVIS phone chat</h1><p>Missing assets/phone_chat.html</p>")
+        return HTMLResponse("<h1>Buddy phone chat</h1><p>Missing assets/phone_chat.html</p>")
 
     @app.get("/api/health")
     async def health():
@@ -375,7 +375,7 @@ def build_app(send_text: Callable[[str], None], ready_check: Callable[[], bool])
         if not text and not images:
             raise HTTPException(400, "empty message")
         if not ready_check():
-            raise HTTPException(503, "JARVIS not ready yet")
+            raise HTTPException(503, "Buddy not ready yet")
         for img in images[:4]:
             if isinstance(img, str) and img:
                 # strip data URL prefix if present
@@ -668,7 +668,7 @@ def build_app(send_text: Callable[[str], None], ready_check: Callable[[], bool])
                     if not text and not images:
                         continue
                     if not ready_check():
-                        await ws.send_json({"type": "error", "payload": "JARVIS not ready yet"})
+                        await ws.send_json({"type": "error", "payload": "Buddy not ready yet"})
                         continue
                     for img in images[:4]:
                         if isinstance(img, str) and img:

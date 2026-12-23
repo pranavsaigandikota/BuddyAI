@@ -1,6 +1,6 @@
 """Buddy app window: agents, group chats, routines, computer and pages in one desktop workspace.
 
-Opened from the JARVIS HUD, the tray menu, or `main.py --workspace`. The JARVIS agent runs on the
+Opened from the Buddy HUD, the tray menu, or `main.py --workspace`. The Buddy agent runs on the
 live BuddyAI runtime (voice, memory, screen, browser research, desktop control), so typed and
 spoken turns land in the same conversation. Other agents are local Ollama personas: they chat,
 see attached screenshots and files, and work together in group chats, but run no tools.
@@ -14,6 +14,7 @@ import concurrent.futures
 import html
 import io
 import json
+import logging
 import math
 import os
 import random
@@ -39,6 +40,7 @@ from PyQt6.QtWidgets import (
 from config import ASSISTANT_NAME, AUDIO, DATA_DIR, LLM, VOICE
 from core import Status, bus, settings, wake_phrase
 import cloud_brain
+import fit
 import instant
 import mcp_catalog
 import mcp_client
@@ -90,7 +92,7 @@ DEFAULT_BOTS = [
         "instructions": (
             "You help the user make decisions. Ask what matters to them, lay the options side by side with "
             "pros, cons, costs and risks, then give a clear recommendation and what would change it. "
-            "Say when you need current facts; the user can ask JARVIS to research them."
+            "Say when you need current facts; the user can ask Buddy to research them."
         ),
     },
     {
@@ -1540,6 +1542,10 @@ class WorkspaceWindow(QWidget):
                        "#ff6b9a", "#ff375f", "#e6c84a", "#64d2ff"}
         for i, b in enumerate(bots):
             b["kind"] = "jarvis" if b["id"] == JARVIS_ID else "persona"
+            if b["kind"] == "jarvis" and b.get("name") == "JARVIS":
+                b["name"] = ASSISTANT_NAME          # saved before the assistant was called Buddy
+            if b["id"] == "decision-helper" and b.get("instructions"):
+                b["instructions"] = b["instructions"].replace("ask JARVIS to", "ask Buddy to")
             if not b.get("color") or b["color"].lower() in old_palette:
                 default = next((d["color"] for d in DEFAULT_BOTS if d["id"] == b["id"]), None)
                 b["color"] = default or BOT_PALETTE[i % len(BOT_PALETTE)]
@@ -2956,7 +2962,9 @@ class WorkspaceWindow(QWidget):
             if images and i == len(history) - 1 and m["role"] == "user":
                 entry["images"] = images
             msgs.append(entry)
-        budget = 40 if deep else profile["max_rounds"]
+        long_task = use_tools and not deep and pc_tools.is_long_task(last_user)
+        budget = 40 if deep else pc_tools.LONG_TASK_ROUNDS if long_task else profile["max_rounds"]
+        reminders, still_missing, prompt_tokens, reply_errors, length_reminders = 0, None, 0, 0, 0
         allowed = bot.get("tools")         # a bot can be limited to some tools; None means all
         tools = [t for t in pc_tools.tools_for(last_user, "lean" if eff_ctx < 4096 else profile["tools"])
                  if allowed is None or t["function"]["name"] in allowed]
@@ -2972,20 +2980,27 @@ class WorkspaceWindow(QWidget):
         tool_nudge = use_tools and bool(tools) and pc_tools.names_existing_path(last_user)
         recovering = False
         attempted_actions = set()
+        outcomes: dict[tuple, int] = {}
         approve_all = False
         try:
             for round_no in range(budget + 2):
                 if not use_cloud:
                     pc_tools.enforce_vram_budget(model)
+                if prompt_tokens > 0.6 * eff_ctx and pc_tools.trim_old_results(msgs):
+                    prompt_tokens = 0
                 body = {"model": model, "messages": msgs, "stream": True,
                         "options": {"num_ctx": eff_ctx}}
+                if profile["think"] == "off" and not use_cloud and not deep and "thinking" in (capabilities or []):
+                    body["think"] = False
+                elif (profile["think"] == "low" or fit.tested(model).get("think") == "low") and not use_cloud and not deep and model.lower().startswith("gpt-oss"):
+                    body["think"] = "low"        # the only family here with levels; others think or don't
                 if profile["temperature"] is not None:
                     body["options"]["temperature"] = profile["temperature"]
                 if detail:
                     body["options"]["num_predict"] = 4096 if use_cloud else -1
                 else:
                     # Small models sometimes never stop. Thinking counts too, so models that think get more room.
-                    body["options"]["num_predict"] = 4096 if use_cloud or "thinking" in (capabilities or []) else 2048
+                    body["options"]["num_predict"] = 8192 if long_task else 4096 if use_cloud or "thinking" in (capabilities or []) else 2048
                 if deep or should_offload:
                     body["keep_alive"] = "10m"
                 if recovering and not use_cloud and model.lower().startswith("gpt-oss"):
@@ -2999,24 +3014,62 @@ class WorkspaceWindow(QWidget):
                             "computer_task", "Start a visible desktop task using Buddy's shared computer operator. The task runs in the background.",
                             {"goal": {"type": "string"}}, ["goal"])]
                 text, thinking, calls, last, done_reason = "", "", [], 0.0, ""
-                for chunk in cloud_brain.chat_stream(body, use_cloud):
-                    if key in self.cancel:
-                        break
-                    if "fallback" in chunk:
-                        use_cloud = False
-                        steps.append(f"{chunk['fallback']} Answering on this PC")
+                try:
+                    for chunk in cloud_brain.chat_stream(body, use_cloud):
+                        if key in self.cancel:
+                            break
+                        if "fallback" in chunk:
+                            use_cloud = False
+                            steps.append(f"{chunk['fallback']} Answering on this PC")
+                            self.stream_chunk.emit(key, shown(""))
+                            continue
+                        msg = chunk.get("message") or {}
+                        done_reason = chunk.get("done_reason") or done_reason
+                        prompt_tokens = (chunk.get("prompt_eval_count") or 0) + (chunk.get("eval_count") or 0) or prompt_tokens
+                        calls += msg.get("tool_calls") or []
+                        text += msg.get("content") or ""
+                        thinking += msg.get("thinking") or ""
+                        now = time.monotonic()
+                        if text and now - last > 0.04:
+                            self.stream_chunk.emit(key, shown(text))
+                            last = now
+                except cloud_brain.ReplyError as e:
+                    # A reply Ollama can't read, often a broken tool call, should not end the job.
+                    reply_errors += 1
+                    if reply_errors > 3 or key in self.cancel:
+                        raise
+                    logging.getLogger("jarvis.workspace").warning("unreadable reply from %s, trying again: %s", model, e)
+                    msgs.append({"role": "user", "content": (
+                        "Your last reply could not be read, so nothing from it happened. Continue with one small step: "
+                        "a single tool call with complete, valid arguments.")})
+                    continue
+                if text and not calls and body.get("tools") and not use_cloud:
+                    calls = pc_tools.calls_in_text(text, {t["function"]["name"] for t in body["tools"]})
+                    text = "" if calls else text
+                full = text
+                if long_task and not calls and not recovering and key not in self.cancel and round_no < budget - 1:
+                    # Do not take "finished" at its word while files the user asked for are missing.
+                    missing = pc_tools.missing_files(last_user)
+                    short = [] if missing else pc_tools.short_files(last_user)
+                    progress = (missing, short, len(steps))
+                    reminders = reminders + 1 if progress == still_missing else 0
+                    still_missing = progress
+                    if short and length_reminders < 3:
+                        length_reminders += 1
+                        msgs.append({"role": "assistant", "content": text or "I'm continuing."})
+                        msgs.append({"role": "user", "content": (
+                            f"Almost finished, but {'; '.join(short)}. Read it, add the missing detail from the real data, not filler, "
+                            "and save the complete file again.")})
                         self.stream_chunk.emit(key, shown(""))
                         continue
-                    msg = chunk.get("message") or {}
-                    done_reason = chunk.get("done_reason") or done_reason
-                    calls += msg.get("tool_calls") or []
-                    text += msg.get("content") or ""
-                    thinking += msg.get("thinking") or ""
-                    now = time.monotonic()
-                    if text and now - last > 0.04:
-                        self.stream_chunk.emit(key, shown(text))
-                        last = now
-                full = text
+                    if missing and reminders < 4:
+                        msgs.append({"role": "assistant", "content": text or "I'm continuing."})
+                        msgs.append({"role": "user", "content": (
+                            f"Not finished. These files from my request don't exist yet: {', '.join(missing[:12])}. "
+                            + ("Don't describe what you will do. " if reminders else "") +
+                            f"Create {missing[0]} now with your tools, then continue with the rest.")})
+                        self.stream_chunk.emit(key, shown(""))
+                        continue
                 if text.strip() and not calls and done_reason == "length":
                     full = text + "\n\n*Stopped at the length limit. Say \u201ccontinue\u201d for more.*"
                     break
@@ -3103,6 +3156,14 @@ class WorkspaceWindow(QWidget):
                                     routine_state["desktop_pending"] = True
                         else:
                             result = pc_tools.run(name, args, approve=approve_action, user_text=last_user, turn_id=key)
+                    # The same step with the same outcome for the third time is a loop, even when other steps come in between.
+                    outcome = (*operation, str(result).removeprefix("[Cached receipt: already completed] "))
+                    outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                    if outcomes[outcome] >= 3:
+                        missing = pc_tools.missing_files(last_user) if long_task else []
+                        todo = f"Create {missing[0]} now." if missing else "Finish the request with what you have."
+                        result = (f"{str(result)[:300]}\n\nYou have now done exactly this {outcomes[outcome]} times with the same result. "
+                                  f"Do not repeat it. {todo}")
                     msgs.append({"role": "tool", "tool_name": name, "content": result})
         except Exception as e:
             if routine_state is not None:

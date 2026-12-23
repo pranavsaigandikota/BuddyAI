@@ -1,4 +1,4 @@
-"""Show JARVIS's ghost cursor gliding around the primary screen for a few seconds (visual check)."""
+"""Show Buddy's ghost cursor gliding around the primary screen for a few seconds (visual check)."""
 import sys
 from pathlib import Path
 

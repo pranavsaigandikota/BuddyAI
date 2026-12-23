@@ -20,6 +20,7 @@ import httpx
 import cloud_brain
 import net_policy
 from config import LLM
+from fit import fitter
 
 log = logging.getLogger("jarvis.ollama")
 
@@ -270,8 +271,8 @@ class OllamaClient:
 
         if gpu_reserved():
             return
-        await self._client.post("/api/chat", json={"model": self.model, "messages": [], "keep_alive": LLM.keep_alive,
-                                                   "options": {"num_ctx": self.num_ctx}})
+        await self._client.post("/api/chat", json=fitter.apply({
+            "model": self.model, "messages": [], "keep_alive": LLM.keep_alive, "options": {"num_ctx": self.num_ctx}}))
         try:
             await self.embed(["warm up"])
         except Exception as e:
@@ -326,6 +327,8 @@ class OllamaClient:
         if gpu_reserved():
             body["options"]["num_gpu"] = 0
             body["keep_alive"] = 0
+        else:
+            body = fitter.apply(body)
         if tools:
             body["tools"] = tools
         if compat_fmt is not None:
@@ -406,6 +409,8 @@ class OllamaClient:
                                     continue
                             except Exception:
                                 pass
+                        if attempt < 2 and r.status_code >= 500 and await asyncio.to_thread(fitter.failed, active_model, err):
+                            continue
                         if attempt < 2 and r.status_code in (429, 500, 502, 503, 504):
                             await asyncio.sleep(_retry_after_s(r.headers, attempt))
                             continue
@@ -421,16 +426,19 @@ class OllamaClient:
                         except Exception:
                             pass
                         raise OllamaError(_friendly_http_error(r.status_code, err))
+                    engine_error = ""
                     async for line in r.aiter_lines():
                         if not line.strip():
                             continue
                         chunk = json.loads(line)
                         if "error" in chunk:
-                            raise OllamaError(chunk["error"])
+                            engine_error = str(chunk["error"])
+                            break
                         msg = chunk.get("message") or {}
                         if ttft_ms == 0.0 and (msg.get("content") or msg.get("tool_calls")):
                             ttft_ms = (time.perf_counter() - t0) * 1000.0
                         if chunk.get("done"):
+                            await asyncio.to_thread(fitter.finished, active_model, chunk, body["options"])
                             load_ms = (chunk.get("load_duration") or 0) / 1e6
                             prompt_eval_ms = (chunk.get("prompt_eval_duration") or 0) / 1e6
                             eval_dur_s = (chunk.get("eval_duration") or 0) / 1e9
@@ -447,6 +455,12 @@ class OllamaClient:
                                     cause_hint, ttft_ms, load_ms, prompt_eval_ms, active_model,
                                 )
                         yield chunk
+                    if engine_error:
+                        # Asking again is only safe while nothing has been said yet.
+                        again = await asyncio.to_thread(fitter.failed, active_model, engine_error)
+                        if again and ttft_ms == 0.0 and attempt < 2:
+                            continue
+                        raise OllamaError(engine_error)
                     total_ms = (time.perf_counter() - t0) * 1000.0
                     tok_s = round(tokens_out / eval_dur_s, 1) if eval_dur_s > 0 else 0.0
                     self.last_metrics = {
@@ -574,6 +588,8 @@ class OllamaClient:
                                 continue
                         except Exception:
                             pass
+                    if attempt < 2 and r.status_code >= 500 and await asyncio.to_thread(fitter.failed, active_model, err):
+                        continue
                     if attempt < 2 and r.status_code in (429, 500, 502, 503, 504):
                         await asyncio.sleep(_retry_after_s(r.headers, attempt))
                         continue
