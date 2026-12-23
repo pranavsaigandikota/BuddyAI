@@ -1216,10 +1216,124 @@ class WorkspaceWindow(QWidget):
             self._fill_tools()
 
     def _maybe_show_setup_dialog(self) -> None:
+        import modes
+
+        if not modes.mode_manager.wizard_done():
+            self._open_mode_wizard()
         if pc_tools.setup_prompt_shown():
             return
         pc_tools.mark_setup_prompt_shown()
         self._open_setup_dialog()
+
+    def _open_mode_wizard(self) -> None:
+        import modes
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Welcome to BuddyAI — Choose Setup Mode")
+        dlg.setMinimumWidth(540)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        lay.addWidget(label("How will you use this?", "h2"))
+        lay.addWidget(label(
+            "No sign-up or account required. Everything runs locally on your PC. "
+            "You can change Open, Custom, or Developer settings anytime.",
+            "caption", wrap=True,
+        ))
+
+        picker = QComboBox()
+        for m in (modes.SetupMode.OPEN, modes.SetupMode.CUSTOM, modes.SetupMode.DEVELOPER, modes.SetupMode.REGULATED):
+            title, _desc = modes.MODE_DESCRIPTIONS[m]
+            picker.addItem(title, m.value)
+        picker.setCurrentIndex(max(0, picker.findData(modes.mode_manager.mode.value)))
+        lay.addWidget(picker)
+
+        desc_lbl = label("", "caption", wrap=True)
+        lay.addWidget(desc_lbl)
+
+        def _update_desc() -> None:
+            m = modes.SetupMode(picker.currentData())
+            _, desc = modes.MODE_DESCRIPTIONS[m]
+            pol = modes.preset_for(m)
+            details = (
+                f"{desc}\n\n"
+                f"• Models: {pol.models_policy}  ·  Network/Cloud: {'Allowed (your choice)' if pol.network_cloud_allowed else 'Blocked (offline)'}\n"
+                f"• Approvals: {pol.approval_mode}  ·  Audit trail: {pol.audit_trail_mode}"
+            )
+            desc_lbl.setText(details)
+
+        picker.currentIndexChanged.connect(lambda _: _update_desc())
+        _update_desc()
+
+        legal_lbl = label(
+            "Privacy & License: BuddyAI collects zero telemetry and requires no account. "
+            "Provided under the MIT License without warranty. Regulated mode supports technical controls "
+            "for organizational programs, and does not itself certify legal/clinical compliance.",
+            "caption", wrap=True,
+        )
+        lay.addWidget(legal_lbl)
+
+        btns = QHBoxLayout()
+        privacy_btn = QPushButton("Privacy && Disclaimers")
+        privacy_btn.clicked.connect(self._open_privacy_dialog)
+        btns.addWidget(privacy_btn)
+        btns.addStretch(1)
+        ok_btn = QPushButton("Continue")
+        ok_btn.setProperty("accent", True)
+        btns.addWidget(ok_btn)
+        lay.addLayout(btns)
+
+        def _apply() -> None:
+            chosen = modes.SetupMode(picker.currentData())
+            ok, msg = modes.mode_manager.set_mode(chosen)
+            if not ok:
+                QMessageBox.warning(dlg, "Setup Mode", msg)
+                return
+            self._refresh_mode_badge()
+            dlg.accept()
+
+        ok_btn.clicked.connect(_apply)
+        dlg.exec()
+
+    def _open_privacy_dialog(self) -> None:
+        root = Path(__file__).resolve().parent
+        priv = root / "docs" / "PRIVACY_POLICY.md"
+        legal = root / "docs" / "LEGAL_AND_CLAIMS.md"
+        text = ""
+        if priv.is_file():
+            text += priv.read_text(encoding="utf-8") + "\n\n---\n\n"
+        if legal.is_file():
+            text += legal.read_text(encoding="utf-8")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("BuddyAI Privacy Policy, License & Disclaimers")
+        dlg.setMinimumSize(560, 440)
+        lay = QVBoxLayout(dlg)
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText(text or "Local-first, zero-telemetry MIT-licensed assistant.")
+        lay.addWidget(view)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        lay.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignRight)
+        dlg.exec()
+
+    def _refresh_mode_badge(self) -> None:
+        import modes
+
+        m = modes.mode_manager.mode
+        title, _ = modes.MODE_DESCRIPTIONS[m]
+        if hasattr(self, "mode_badge"):
+            self.mode_badge.setText(f"Mode: {title}")
+            if m == modes.SetupMode.REGULATED:
+                self.mode_badge.setStyleSheet(
+                    "QPushButton { padding: 3px 10px; border-radius: 10px; font-size: 8.5pt; font-weight: 600; "
+                    "background: rgba(239,68,68,0.22); border: 1px solid rgba(239,68,68,0.65); color: #FCA5A5; }"
+                )
+            else:
+                self.mode_badge.setStyleSheet(
+                    "QPushButton { padding: 3px 10px; border-radius: 10px; font-size: 8.5pt; "
+                    "background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14); color: rgba(245,245,245,0.85); }"
+                )
 
     def _open_setup_dialog(self) -> None:
         import hw_setup
@@ -1770,6 +1884,12 @@ class WorkspaceWindow(QWidget):
         tv.addWidget(self.head_title)
         tv.addLayout(sub)
         th.addLayout(tv, 1)
+        self.mode_badge = QPushButton("Mode: Open")
+        self.mode_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mode_badge.setToolTip("Current BuddyAI setup mode (click to view or switch)")
+        self.mode_badge.clicked.connect(self._open_mode_wizard)
+        self._refresh_mode_badge()
+        th.addWidget(self.mode_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         history_btn = QPushButton("History")
         history_btn.setToolTip("Restore a conversation backup or undo recorded file changes")
         history_btn.clicked.connect(self._history_menu)
@@ -3364,7 +3484,59 @@ class WorkspaceWindow(QWidget):
             self.preview.setText(f"Screen capture failed: {e}")
 
     def _fill_settings(self) -> None:
+        import data_portability
+        import modes
+
         clear_layout(self.settings_body)
+        self.settings_body.addWidget(group_label("Setup mode & workspace"))
+        mcard, mcv = make_card()
+        m_btn = QPushButton("Change mode")
+        m_btn.clicked.connect(self._open_mode_wizard)
+        info = modes.mode_manager.summary()
+        card_row(mcv, f"Active mode: {info['label']}", m_btn, glyph="shield",
+                 sub=f"Workspace: {info['workspace']}")
+        self.settings_body.addWidget(mcard)
+
+        self.settings_body.addWidget(group_label("Privacy, legal & data portability (no account needed)"))
+        pcard, pcv = make_card()
+        exp_btn = QPushButton("Export my data (.zip)")
+
+        def _do_export() -> None:
+            dest, _ = QFileDialog.getSaveFileName(self, "Export BuddyAI Data", "buddyai-backup.zip", "Zip Archives (*.zip)")
+            if not dest:
+                return
+            ok, msg, _ = data_portability.export_user_data(Path(dest))
+            if ok:
+                QMessageBox.information(self, "Export Complete", msg)
+            else:
+                QMessageBox.warning(self, "Export Blocked", msg)
+
+        exp_btn.clicked.connect(_do_export)
+        card_row(pcv, "Move your data to another PC", exp_btn, glyph="folder",
+                 sub="Exports chats, memories, routines, settings, and skills with SHA-256 verification.")
+
+        imp_btn = QPushButton("Import data (.zip)")
+
+        def _do_import() -> None:
+            src, _ = QFileDialog.getOpenFileName(self, "Import BuddyAI Data", "", "Zip Archives (*.zip)")
+            if not src:
+                return
+            ok, msg, _ = data_portability.import_user_data(Path(src))
+            if ok:
+                QMessageBox.information(self, "Import Complete", msg)
+            else:
+                QMessageBox.warning(self, "Import Failed", msg)
+
+        imp_btn.clicked.connect(_do_import)
+        card_row(pcv, "Restore data from backup", imp_btn, glyph="folder",
+                 sub="Verifies every file hash before restoring locally.")
+
+        pol_btn = QPushButton("View Privacy && Disclaimers")
+        pol_btn.clicked.connect(self._open_privacy_dialog)
+        card_row(pcv, "Privacy Policy, MIT License & Disclaimers", pol_btn, glyph="info",
+                 sub="Zero sign-up, zero telemetry, 100% local ownership.")
+        self.settings_body.addWidget(pcard)
+
         self._voice_settings(self.settings_body)
 
     def _voice_settings(self, body=None) -> None:

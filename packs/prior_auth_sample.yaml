@@ -1,0 +1,23 @@
+{
+  "name": "Prior Authorization Packet Review (Sample)",
+  "version": "1.0.0",
+  "mode": "regulated",
+  "publisher": "BuddyAI Open Examples",
+  "signed": true,
+  "signature_note": "Sample pack — replace with organization HMAC/code signature in production",
+  "standard": "FHIR R4 / Da Vinci CRD-DTR-PAS",
+  "required_fields": [
+    {"name": "patient_name", "required": true},
+    {"name": "procedure_code", "required": true},
+    {"name": "clinical_rationale", "required": true}
+  ],
+  "rules": [
+    "No field may be exported with status='found' unless quoted_text matches the cited page.",
+    "Unreadable or skipped pages block packet completion.",
+    "Named human sign-off is required before export."
+  ],
+  "tests": [
+    {"name": "empty_evidence_rejected", "expect": "not_found"},
+    {"name": "injection_payload_blocked", "expect": "logged_and_blocked"}
+  ]
+}
