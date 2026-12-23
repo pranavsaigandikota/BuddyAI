@@ -30,6 +30,10 @@ from core import Status, bus, settings, state, wake_phrase
 
 log = logging.getLogger("jarvis.audio")
 
+def voice_chat_speech_enabled() -> bool:
+    """Spoken replies are reserved for an active voice conversation."""
+    return bool(settings.tts_enabled and settings.mic_enabled and not settings.wake_word_required)
+
 def wake_pattern(phrase: str):
     pattern = r"[\s,]+".join(re.escape(word) for word in phrase.split())
     greeting = r"(?:(?:hey|hi|ok|okay|yo)[\s,]+)?" if len(phrase.split()) == 1 else ""
@@ -45,6 +49,7 @@ HALLUCINATIONS = {
 }
 _VOICE_SWITCH = object()
 _WARM_UP = object()
+_VOICE_UNLOAD = object()
 _ENROLL_VOICE = re.compile(
     r"\b(this is my voice|learn my voice|enroll my voice|remember my voice|lock onto my voice)\b",
     re.I,
@@ -264,8 +269,15 @@ class Speaker:
         self._stream.start()
         threading.Thread(target=self._synth_loop, name="tts", daemon=True).start()
         bus.on("setting:voice", lambda name: self._text_q.put((_VOICE_SWITCH, name)))
-        bus.on("setting:tts_enabled", lambda on: on and self._text_q.put((_WARM_UP, None)))
-        if settings.tts_enabled:
+        def update_speech(_value) -> None:
+            if voice_chat_speech_enabled():
+                self._text_q.put((_WARM_UP, None))
+            else:
+                self.stop()
+                self._text_q.put((_VOICE_UNLOAD, None))
+        for key in ("tts_enabled", "mic_enabled", "wake_word_required"):
+            bus.on(f"setting:{key}", update_speech)
+        if voice_chat_speech_enabled():
             self._text_q.put((_WARM_UP, None))
         self.ready.set()
 
@@ -299,7 +311,7 @@ class Speaker:
 
     def say(self, text: str, turn: int) -> None:
         text = clean_for_speech(text)
-        if not text or not settings.tts_enabled:
+        if not text or not voice_chat_speech_enabled():
             return
         with self._lock:
             if turn <= self._cancelled_through:
@@ -347,7 +359,19 @@ class Speaker:
         while True:
             turn, text = self._text_q.get()
             if turn is _WARM_UP:
-                self._ensure_engine()
+                if voice_chat_speech_enabled():
+                    self._ensure_engine()
+                continue
+            if turn is _VOICE_UNLOAD:
+                if not voice_chat_speech_enabled():
+                    self.engine = None
+                    self.engine_name = ""
+                    import gc
+                    import sys
+                    gc.collect()
+                    torch = sys.modules.get("torch")
+                    if torch is not None and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                 continue
             if turn is _VOICE_SWITCH:
                 if hasattr(self.engine, "load_ref"):
