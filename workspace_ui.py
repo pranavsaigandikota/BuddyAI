@@ -2885,6 +2885,21 @@ class WorkspaceWindow(QWidget):
                 capabilities = pc_tools._ollama("/api/show", {"model": model}).get("capabilities")
             except Exception:
                 pass
+        if (not use_cloud and bot.get("pc_access", True) and isinstance(capabilities, list)
+                and "tools" not in capabilities):
+            try:
+                available = pc_tools._ollama("/api/tags").get("models", [])
+                candidates = sorted((m for m in available if m.get("name") and "embed" not in m["name"].lower()),
+                                    key=lambda m: int(m.get("size") or float("inf")))
+                for candidate in candidates:
+                    name = candidate["name"]
+                    caps = pc_tools._ollama("/api/show", {"model": name}).get("capabilities")
+                    if isinstance(caps, list) and "tools" in caps and (not images or "vision" in caps):
+                        model, capabilities = name, caps
+                        res_note = f"Using {name} for tool support"
+                        break
+            except Exception:
+                pass
         if images and (not isinstance(capabilities, list) or "vision" not in capabilities):
             msg = ("I can't verify this model supports images." if capabilities is None else
                    "This model can't interpret images. Choose a vision-capable model in Settings.")
