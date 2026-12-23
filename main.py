@@ -48,8 +48,8 @@ STATUS_STYLE = {
 PULSING = {Status.LISTENING, Status.THINKING, Status.SPEAKING, Status.ACTING, Status.BOOTING, Status.TRANSCRIBING}
 
 STARTUP_TEXT = (
-    f"Say \u201c{WAKE_LABEL}\u201d (chime), then talk. Right after I answer you can reply without the wake word. "
-    f"I don't listen while I'm talking \u2013 interrupt with \u201c{WAKE_LABEL}\u201d or Stop. Or type below. "
+    f"Say \u201c{WAKE_LABEL}\u201d, then talk. In voice chat, you can interrupt by speaking; "
+    f"in wake-word mode, say \u201c{WAKE_LABEL}\u201d or press Stop. Or type below. "
     "I live in the tray: Ctrl+Alt+J hides/shows this panel, Ctrl+Alt+M mutes the mic. "
     "Mention \u201cthis error\u201d, \u201cmy screen\u201d or \u201cwhat am I holding\u201d and I'll look."
 )

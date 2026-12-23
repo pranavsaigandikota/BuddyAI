@@ -106,6 +106,33 @@ CAMERA_HINT = re.compile(
     r"solder|breadboard|wearing|behind me|in front of me)\b",
     re.I,
 )
+DESKTOP_CONTROL = re.compile(
+    r"\b(?:take\s+(?:over|control)(?:\s+of)?\s+(?:(?:my|the|this|(?:the\s+)?user'?s)\s+)?(?:screen|computer|pc|desktop|window)"
+    r"|(?:use|move|control|operate)\s+(?:(?:your|the|my|a)\s+)?(?:mouse|cursor|pointer)"
+    r"|(?:use|control|operate)\s+(?:(?:my|the|this)\s+)?(?:screen|computer|desktop)\s+(?:directly|with (?:your|the) (?:mouse|cursor)))\b", re.I,
+)
+
+
+def wants_desktop_control(text: str) -> bool:
+    if re.match(r"\s*(?:how|what|why|explain)\b", text or "", re.I):
+        return False
+    return bool(DESKTOP_CONTROL.search(text or ""))
+
+
+def desktop_request_question(text: str) -> str:
+    clean = re.sub(r"[.!?]+$", "", (text or "").strip())
+    if re.fullmatch(r"(?:please\s+)?(?:take\s+(?:over|control)(?:\s+of)?\s+(?:(?:my|the|this)\s+)?(?:screen|computer|pc|desktop|window)|use\s+(?:(?:your|the|my)\s+)?(?:mouse|cursor|pointer))(?:\s+please)?", clean, re.I):
+        return "What would you like me to do on your screen?"
+    if re.search(r"\b(?:change|set|adjust)\b.{0,50}\baspect ratio\b", clean, re.I) and not re.search(r"\b\d{1,5}\s*(?::|x|by)\s*\d{1,5}\b", clean, re.I):
+        return "Which aspect ratio or screen resolution would you like?"
+    return ""
+
+
+async def dispatch_desktop_control(actions, text: str) -> str:
+    """Pass the original trusted instruction through the normal action gate."""
+    return await actions.call("computer_task", {"goal": text, "mode": "desktop"}, user_text=text)
+
+
 SENTENCE_END = re.compile(r"([.!?\u2026]+[\"')\]]?)(\s+)")
 MEMORY_NOTE = re.compile(r"^(the )?user(['\u2019]s)?\s+(is|has|prefers|likes|uses|switched|wants|works|now|project|robot|was)\b", re.I)
 _CLAIM = re.compile(
@@ -237,6 +264,7 @@ class Brain:
         self._ambient: asyncio.Task | None = None
         self._repeat_note = ""
         self._cut_carry: str | None = None  # unfinished sentence when a reply hit the token limit
+        self._desktop_pending = ""
         self.agent = None  # ComputerAgent
         self.pending_alerts: list[str] = []  # routine alerts not spoken yet (quiet hours, user away)
 
@@ -258,6 +286,7 @@ class Brain:
         self.history.clear()
         self.session_notes.clear()
         self.actions.pending_video = None
+        self._desktop_pending = ""
         self.recent_replies.clear()
         bus.emit("toast", "Conversation context cleared (long-term memory kept).")
 
@@ -382,6 +411,39 @@ class Brain:
                              "I can suggest repairs, and installations need your approval.")
                 except Exception as exc:
                     reply = f"I couldn't reach Ollama to complete the self-check: {exc}"
+                self._speak_now(reply, turn_id)
+                self._remember_exchange(text, reply)
+                bus.emit("reply_done", reply)
+                return
+            if (self._desktop_pending and re.match(r"\s*(?:what|why|how|who|when|where)\b", text, re.I)
+                    and not wants_desktop_control(text)):
+                self._desktop_pending = ""
+            if source != "camera" and (self._desktop_pending or wants_desktop_control(text)):
+                if self._desktop_pending and re.fullmatch(r"\s*(?:no|cancel|never ?mind|stop)[.!?\s]*", text, re.I):
+                    self._desktop_pending = ""
+                    reply = "Okay, I won't start the desktop task."
+                    self._speak_now(reply, turn_id)
+                    self._remember_exchange(text, reply)
+                    bus.emit("reply_done", reply)
+                    return
+                if self._desktop_pending and re.fullmatch(r"\s*(?:yes|yeah|okay|ok|sure|please)[.!?\s]*", text, re.I):
+                    reply = desktop_request_question(self._desktop_pending) or "What would you like me to do?"
+                    self._speak_now(reply, turn_id)
+                    self._remember_exchange(text, reply)
+                    bus.emit("reply_done", reply)
+                    return
+                goal = f"{self._desktop_pending}. {text}" if self._desktop_pending else text
+                question = desktop_request_question(goal)
+                if question:
+                    self._desktop_pending = goal
+                    self._speak_now(question, turn_id)
+                    self._remember_exchange(text, question)
+                    bus.emit("reply_done", question)
+                    return
+                self._desktop_pending = ""
+                result = await dispatch_desktop_control(self.actions, goal)
+                reply = ("I'm starting the desktop task. I'll report what happened when it finishes."
+                         if re.match(r"Job \d+ started\b", result) else result)
                 self._speak_now(reply, turn_id)
                 self._remember_exchange(text, reply)
                 bus.emit("reply_done", reply)

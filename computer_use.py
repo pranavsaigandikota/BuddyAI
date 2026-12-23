@@ -96,6 +96,8 @@ Rules:
 - "thought": max 15 words.
 - First make sure the right app is in front: focus it (by its name from the open-windows list), open_app, or open_url. For web lookups go straight to open_url with a search URL.
 - Look at the screenshot carefully; only click things you can actually see right now. Prefer keyboard shortcuts and open_url when they are faster.
+- When the user explicitly asks to use the mouse or cursor, use visible pointer actions instead of replacing the request with shell commands or shortcuts. You already have desktop control; do not look for a control button in Buddy.
+- If a setting's desired value is missing (for example, a display aspect ratio), ask the user which value before changing it.
 - The goal is an instruction for you to execute. For weather or any public web lookup, open the search URL as your first action. Never paste a screen-control command into a chat or another assistant.
 - To start a program use open_app (not the Run dialog or Start menu).
 - If an action had no visible effect, or you already tried something twice, use a different approach (or lookup).
@@ -380,10 +382,6 @@ class ComputerAgent:
         return result
 
     def _stuck(self, summary: str, steps: list[Step]) -> TaskResult:
-        from builder import ask_builder
-        tried = "\n".join(step.note for step in steps[-8:])
-        if ask_builder(self.goal, summary, tried):
-            summary = "I'm asking the builder how to do this so I can do it next time."
         return TaskResult("failed", summary, steps)
 
     async def _decide(self, goal: str, steps: list[Step], shot: Image.Image, n: int) -> dict:

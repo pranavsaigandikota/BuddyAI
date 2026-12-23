@@ -51,6 +51,10 @@ _ENROLL_VOICE = re.compile(
 )
 
 
+def voice_barge_enabled(wake_required: bool, configured: bool) -> bool:
+    return configured or not wake_required
+
+
 def filter_speaker_segments(segments, audio: np.ndarray, gate):
     """Filter separable long segments after enrollment; overlapping voices may remain."""
     if not gate.ready or len(segments) < 2:
@@ -621,7 +625,10 @@ class Listener(threading.Thread):
             # --- while speaking: voice barge-in (optional) or phrase-wake hunt
             if self.speaker.playing and self.mode != "recording":
                 hunt_wake = phrase_wake and settings.wake_word_required
-                if not AUDIO.barge_in_by_voice and not hunt_wake:
+                # In an active voice conversation, allow natural interruptions.
+                # Wake-word mode retains its stricter wake confirmation.
+                voice_barge = voice_barge_enabled(settings.wake_word_required, AUDIO.barge_in_by_voice)
+                if not voice_barge and not hunt_wake:
                     preroll.clear()
                     continue
                 self.pb_env = max(self.speaker.playback_rms, self.pb_env * 0.85)
@@ -634,7 +641,7 @@ class Listener(threading.Thread):
                 barge_ms = barge_ms + frame_ms if speechish else 0.0
                 preroll.append(frame)
                 if barge_ms >= AUDIO.barge_in_ms:
-                    if AUDIO.barge_in_by_voice and not hunt_wake:
+                    if voice_barge and not hunt_wake:
                         log.info("barge-in (voice)")
                         self.speaker.stop()
                         bus.emit("barge_in", "voice")
