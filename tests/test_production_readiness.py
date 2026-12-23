@@ -202,7 +202,7 @@ def test_auto_runtime_profiles_scale_across_hardware_tiers():
 
     gtx1650 = hw_setup.HardwareSpecs("NVIDIA GeForce GTX 1650", 4.0, 8.0, "i5-9300H", 8, True)
     p_4gb = auto_runtime.build_runtime_profile(gtx1650)
-    assert p_4gb.max_loaded_models == 1
+    assert p_4gb.max_loaded_models == 2
     assert p_4gb.num_ctx == 4096
     assert p_4gb.recommended_chat == "qwen2.5:3b"
     assert p_4gb.keep_embed_during_power_task is False

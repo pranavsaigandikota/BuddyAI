@@ -106,11 +106,12 @@ def build_runtime_profile(specs: hw_setup.HardwareSpecs | None = None) -> Runtim
             recommended_coding=rec.coding_model,
         )
     if vram >= hw_setup.MIN_VRAM_GB:
-        # Compact GPU (e.g. GTX 1650 4 GB): ONE chat model in VRAM at a time so it never spills to RAM!
+        # Compact GPU (e.g. GTX 1650 4 GB): allow 2 slots so tiny nomic-embed-text (274 MB)
+        # never evicts the main chat model; plan_memory_transition still prevents two large models.
         return RuntimeProfile(
             tier_name=rec.tier,
             num_ctx=rec.num_ctx,
-            max_loaded_models=1,
+            max_loaded_models=2 if vram >= 3.5 else 1,
             num_parallel=1,
             primary_keep_alive="15m",
             specialist_keep_alive="2m",
@@ -495,8 +496,9 @@ def plan_memory_transition(
         sz_bytes = int(m.get("size_vram") or m.get("size") or 0)
         used_other_gb += sz_bytes / (1024**3)
 
-    # 1. On compact GPUs (max_loaded_models == 1), unload other chat models immediately.
-    if profile.max_loaded_models <= 1:
+    # 1. On compact GPUs (vram < 6 GB), unload other *chat* models immediately,
+    #    keeping tiny embed models unless a power task needs the extra ~274 MB.
+    if profile.vram_budget_gb > 0 and profile.vram_budget_gb < 5.5:
         for m in non_target:
             name = m["name"]
             if _is_embed(name):
@@ -601,6 +603,9 @@ def choose_auto_model(
             if _same_model(cand, name):
                 return cand
         return None
+
+    if not deep and os.environ.get("JARVIS_NO_SWAP") == "1" and _find(primary_model):
+        return _find(primary_model), "fast", False
 
     has_gpu = specs.vram_gb >= hw_setup.MIN_VRAM_GB
     task = "reasoning" if deep else pc_tools.classify_task(user_text)

@@ -225,15 +225,15 @@ class ResourceMonitor:
         """Return (model, num_ctx, note) respecting Quiet mode and auto-downshift."""
         snap = self.snapshot
         if snap.override:
-            return default_model, pc_tools.DEFAULT_CTX, ""
+            return default_model, pc_tools.effective_ctx(), ""
         if snap.downshifted:
             small = snap.small_model or find_small_model(default_model)
-            ctx = QUIET_CTX if snap.quiet_mode else pc_tools.DEFAULT_CTX
+            ctx = min(QUIET_CTX, pc_tools.effective_ctx()) if snap.quiet_mode else pc_tools.effective_ctx()
             if small and small != default_model:
                 return small, ctx, snap.reason
             if snap.quiet_mode:
-                return default_model, QUIET_CTX, snap.reason
-        return default_model, pc_tools.DEFAULT_CTX, ""
+                return default_model, min(QUIET_CTX, pc_tools.effective_ctx()), snap.reason
+        return default_model, pc_tools.effective_ctx(), ""
 
     @staticmethod
     def _unload_all_chat() -> None:

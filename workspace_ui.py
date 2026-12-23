@@ -2740,7 +2740,7 @@ class WorkspaceWindow(QWidget):
             model, task_label, should_offload = default_model, "", False
         else:
             model, task_label, should_offload = pc_tools.pick_model(last_user, default_model, deep=deep)
-        eff_ctx = pc_tools.RESEARCH_CTX if (deep or should_offload) else pc_tools.DEFAULT_CTX
+        eff_ctx = pc_tools.effective_ctx()
         res_note = ""
         if not use_cloud and not deep and not should_offload:
             model, eff_ctx, res_note = resource_monitor.monitor.effective_model(model)
@@ -3657,6 +3657,30 @@ class WorkspaceWindow(QWidget):
         pilot_sw.setEnabled(False)
         pilot_sub = "Paused until folder-scoped permissions and file undo are available. Changes require approval."
         card_row(cv_s, "Autopilot", pilot_sw, glyph="shield", sub=pilot_sub)
+        from orchestrator.ledger_bridge import ledger_runtime
+        ledger_sw = Switch(ledger_runtime.is_enabled())
+        ledger_sw.toggled.connect(lambda on: (ledger_runtime.set_enabled(on), self._fill_tools()))
+        card_row(cv_s, "LEDGER staged verification (experimental)", ledger_sw, glyph="shield",
+                 sub="Batches risky file/shell approvals in SQLite WAL instead of swapping per step.")
+        if ledger_runtime.is_enabled():
+            pending_rows = ledger_runtime.needs_human()
+            if not pending_rows:
+                card_row(cv_s, "LEDGER approval queue", label("Empty", "caption"), glyph="pages",
+                         sub="No actions waiting for approval.")
+            for item in pending_rows[:5]:
+                act_box = QWidget()
+                ah = QHBoxLayout(act_box)
+                ah.setContentsMargins(0, 0, 0, 0)
+                ah.setSpacing(6)
+                app_btn = QPushButton("Approve")
+                rej_btn = QPushButton("Reject")
+                aid = int(item["id"])
+                app_btn.clicked.connect(lambda _c=False, i=aid: (ledger_runtime.approve(i), self._fill_tools()))
+                rej_btn.clicked.connect(lambda _c=False, i=aid: (ledger_runtime.reject(i), self._fill_tools()))
+                ah.addWidget(app_btn)
+                ah.addWidget(rej_btn)
+                card_row(cv_s, f"#{aid} {item['tool']} ({item['agent']})", act_box, glyph="pages",
+                         sub=f"{item['reason']} · {str(item['args'])[:80]}")
         self.tools_body.addWidget(card_s)
         self._fill_cloud_card(weak_pc)
 
