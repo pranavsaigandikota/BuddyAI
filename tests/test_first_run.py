@@ -56,7 +56,8 @@ def test_welcome_benchmark_and_health_popups_open(monkeypatch):
         patch.object(workspace.resource_monitor.monitor, "start"),
         patch.object(workspace.instant, "warm"),
     ):
-        window = workspace.WorkspaceWindow()
+        with patch.object(workspace.WorkspaceWindow, "_maybe_show_setup_dialog"):    # it also opens by itself after a moment
+            window = workspace.WorkspaceWindow()
         try:
             window._maybe_show_setup_dialog()
             assert opened == ["Welcome to BuddyAI — Choose Setup Mode", "Buddy Hardware Benchmark & Model Setup"]
