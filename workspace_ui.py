@@ -20,6 +20,7 @@ import os
 import random
 import re
 import string
+import subprocess
 import sys
 import threading
 import time
@@ -27,7 +28,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-from PyQt6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty, pyqtSignal
+from PyQt6.QtCore import QEasingCurve, QObject, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty, pyqtSignal
 from PyQt6.QtGui import (
     QColor, QCursor, QFont, QFontDatabase, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
 )

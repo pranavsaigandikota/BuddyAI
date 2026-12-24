@@ -81,7 +81,22 @@ The gain held up (5 better, 0 worse, p = 0.03), but the tuner **refused** it for
 
 ## Long jobs: LRAB
 
-`lrab.py` runs Buddy on [LRAB](https://github.com/Mingbird/Mingbird-agent), a public benchmark of long file and coding jobs written by the authors of another agent, Mingbird. It uses their scorer without its AI judge, their time limits and their stop-and-resume test. A guard keeps the agent inside the task folder and off the network. We publish no LRAB score until a full held-out run is finished.
+`lrab.py` runs Buddy on [LRAB](https://github.com/Mingbird/Mingbird-agent), a public benchmark of long file and coding jobs written by the authors of another agent, Mingbird. It uses their scorer without its AI judge, their time limits and their stop-and-resume test. A guard keeps the agent inside the task folder and off the network.
+
+**Buddy scored 0.943 on the 18 held-out tasks** with `qwen3.5:4b` on 2026-12-23. Fifteen tasks scored 1.000. The rest were HWF-09 (0.857), HLH-01 (0.839) and HWF-15 (0.286), where the model got stuck on the "°" sign in a data file and stopped with four files missing.
+
+| Tool | Score |
+| --- | ---: |
+| Mingbird | 0.968 |
+| **Buddy** | **0.943** |
+| pi | 0.893 |
+| goose | 0.718 |
+| OpenCode | 0.632 |
+| mini-swe-agent | 0.150 |
+
+The other scores are the ones Mingbird's authors published for their largest model, 4.7B. We did not rerun those tools, and our PC and setup differ, so treat small gaps as ties.
+
+This is one run. An earlier run was stopped after six tasks (five at 1.000, HWF-03 at 0.786) because it showed Buddy mistaking dropped connections for engine crashes. We fixed that and started all 18 again. Runs before that were interrupted or could not start. HWF-15 was restarted once because other programs needed the graphics card. We changed nothing in response to the final scores. [Raw results](results/lrab-heldout-qwen3.5-4b.json)
 
 ## How it works
 

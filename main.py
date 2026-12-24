@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 
 os.environ.setdefault("PYTHONNOUSERSITE", "1")
 try:  # trust the Windows certificate store (TLS-inspecting antivirus/proxies)
@@ -1143,8 +1144,25 @@ def ensure_ollama() -> None:
         log.warning("could not start Ollama: %s", e)
 
 
+def keep_running_after_errors() -> None:
+    """Log an unhandled error and say so. Without this, Qt closes the whole program and leaves no trace."""
+    def hook(kind, value, tb) -> None:
+        if issubclass(kind, KeyboardInterrupt):
+            sys.__excepthook__(kind, value, tb)
+            return
+        log.error("unhandled error", exc_info=(kind, value, tb))
+        try:
+            bus.emit("toast", f"Something went wrong ({kind.__name__}). Buddy is still running. Details are in logs\\jarvis.log.")
+        except Exception:
+            pass
+
+    sys.excepthook = hook
+    threading.excepthook = lambda a: hook(a.exc_type, a.exc_value, a.exc_traceback) if a.exc_type is not SystemExit else None
+
+
 def main() -> int:
     setup_logging()
+    keep_running_after_errors()
     import net_policy
 
     net_policy.install()      # before anything can open a connection

@@ -19,7 +19,7 @@ BuddyAI is a free, open-source Windows assistant. Talk or type to a local model,
 
 **From source:** extract the [ZIP](https://github.com/pranavsaigandikota/BuddyAI/archive/refs/heads/main.zip) and run **Install-Buddy.bat**, which also lets you choose modules. This has the newest changes, which can be ahead of the released installer.
 
-Windows is the supported desktop release. We have tested on one PC so far, so please [report problems](https://github.com/pranavsaigandikota/BuddyAI/issues). macOS support is in development.
+Windows is the supported desktop release. We have used it on one PC so far, and every build is installed and opened on a clean Windows machine. Please [report problems](https://github.com/pranavsaigandikota/BuddyAI/issues). macOS support is in development.
 
 ## On a low-end PC
 
@@ -56,6 +56,8 @@ We gave local models 12 kinds of everyday file task, such as renaming files or f
 
 Small models still make mistakes, so read each approval before you accept it. These runs used one fast desktop PC, so expect slower times on an older one. Adding more agents did not help, so Buddy uses one.
 
+**Longer jobs:** on [LRAB](https://github.com/Mingbird/Mingbird-agent), a public benchmark of 18 long file and coding jobs, Buddy scored **0.943** out of 1 with Qwen3.5 4B on a graphics card. The published scores for other tools are 0.968 for Mingbird, whose authors made the benchmark, then 0.893, 0.718, 0.632 and 0.150. This was one run on our PC, and we did not rerun the other tools.
+
 [Method, raw results and how to run it on your PC](benchmarks/README.md)
 
 ## Bigger models without a graphics card
@@ -73,7 +75,7 @@ On our fast desktop with the graphics card unused, **gpt-oss 20B** passed 11 of 
 - **Bots and routines.** Create bots with their own instructions and chats. Under **Routines → New routine**, assign scheduled work to a bot. Keep Buddy running so it can dispatch the routine.
 - **Files, study, and integrations.** Work with local files, study from supported documents, and add available integrations from **Tools & MCP**. Some integrations require credentials or provider setup.
 - **Chat history and file undo.** Right-click a message to edit it or rewind the conversation. **History** restores chat backups and offers undo for recorded file changes. File undo stops if a file has changed since Buddy's action. Deleting a whole folder always asks, even after **Approve all**.
-- **Optional extras.** Connect a phone through Tailscale, import a voice clip for supported NVIDIA hardware, or review a video proposal before rendering. Video requires a separately configured runtime and models.
+- **Optional extras.** Connect a phone through Tailscale, import a voice clip (needs an NVIDIA graphics card and [extra setup](TECHNICAL.md)), or review a video proposal before rendering. Video requires a separately configured runtime and models.
 
 Press **Ctrl+Alt+J** to show or hide Buddy, **Ctrl+Alt+M** to mute the microphone, **Ctrl+Alt+Space** for push-to-talk, or **Ctrl+Alt+X** to stop. Ask **“Diagnose yourself”** to check Ollama and the active model's capabilities.
 

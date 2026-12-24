@@ -141,6 +141,11 @@ class OllamaError(RuntimeError):
     pass
 
 
+def _speed(tokens: int, seconds: float) -> float:
+    """Tokens a second, or 0 when the reply was too short to measure ("42" once came out as 650,000)."""
+    return round(tokens / seconds, 1) if tokens >= 8 and seconds > 0 else 0.0
+
+
 class OllamaClient:
     def __init__(self, host: str = LLM.host) -> None:
         self.host = host.rstrip("/")
@@ -462,7 +467,7 @@ class OllamaClient:
                             continue
                         raise OllamaError(engine_error)
                     total_ms = (time.perf_counter() - t0) * 1000.0
-                    tok_s = round(tokens_out / eval_dur_s, 1) if eval_dur_s > 0 else 0.0
+                    tok_s = _speed(tokens_out, eval_dur_s)
                     self.last_metrics = {
                         "model": active_model,
                         "ttft_ms": round(ttft_ms, 1),
@@ -613,7 +618,7 @@ class OllamaClient:
 
                     eval_dur_s = (data.get("eval_duration") or 0) / 1e9
                     eval_count = int(data.get("eval_count") or 0)
-                    tok_s = round(eval_count / eval_dur_s, 1) if eval_dur_s > 0 else 0.0
+                    tok_s = _speed(eval_count, eval_dur_s)
                     load_ms = (data.get("load_duration") or 0) / 1e6
                     auto_runtime.ledger.record_run(
                         active_model, category, ok=True,

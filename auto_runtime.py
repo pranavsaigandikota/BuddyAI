@@ -398,7 +398,7 @@ class ModelUsageLedger:
                         int(row["oom_events"]) + (1 if oom else 0),
                         int(row["reloads"]) + reloaded,
                         round(self._ema(float(row["avg_ttft_ms"]), ttft_ms), 1),
-                        round(self._ema(float(row["avg_tok_s"]), tokens_per_sec), 2),
+                        round(self._ema(float(row["avg_tok_s"]) if row["avg_tok_s"] < 5000 else 0.0, tokens_per_sec), 2) if tokens_per_sec > 0 else row["avg_tok_s"],
                         round(self._ema(float(row["avg_load_ms"]), load_ms), 1),
                         now,
                         error[:240] if error else row["last_error"],
@@ -825,7 +825,7 @@ def spoken_report(report: dict[str, Any], model: str) -> str:
                          "Start Ollama, or reinstall it from ollama.com, then ask me again."])
     if not report.get("ok"):
         return "The engine is running, but no chat model is installed. " + " ".join(problems[:2])
-    speed = next((s for s in ledger.get_stats(model) if s.get("avg_tok_s")), None)
+    speed = next((s for s in ledger.get_stats(model) if 0 < (s.get("avg_tok_s") or 0) < 5000), None)
     said = [f"I'm running on {model}" + (f", at about {speed['avg_tok_s']:.0f} tokens a second lately." if speed else ".")]
     if fixed:
         said.append("I fixed this: " + " ".join(f if f.endswith(".") else f + "." for f in fixed))

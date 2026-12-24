@@ -1,0 +1,39 @@
+# Installs BuddySetup.exe the way a new user does, checks that Buddy opens and answers, then uninstalls it.
+# Made for a throwaway PC such as the GitHub build. It removes the Buddy it installed and keeps its data folder.
+param([Parameter(Mandatory = $true)][string]$Setup, [int]$TimeoutMinutes = 25)
+$ErrorActionPreference = "Stop"
+$App = Join-Path $env:LOCALAPPDATA "BuddyAI"
+$Logs = Join-Path $env:TEMP "buddy-clean-install"
+if (Test-Path -LiteralPath $App) { throw "Buddy is already installed in $App. This test is for a PC without it." }
+New-Item -ItemType Directory -Path $Logs -Force | Out-Null
+
+function Check($name, $ok) {
+    if (-not $ok) { throw "FAILED: $name" }
+    Write-Host "ok   $name"
+}
+function Get-Buddy { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains("$App\main.py") }) }
+
+$before = [Environment]::GetEnvironmentVariables("User")
+$start = Get-Date
+$p = Start-Process (Resolve-Path $Setup) -ArgumentList "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$Logs\installer.log" -PassThru
+$done = Join-Path $App ".venv\setup-complete"
+while (-not (Test-Path -LiteralPath $done) -and -not $p.HasExited -and ((Get-Date) - $start).TotalMinutes -lt $TimeoutMinutes) { Start-Sleep 3 }
+Check "setup finished in $([int]((Get-Date) - $start).TotalSeconds) seconds" (Test-Path -LiteralPath $done)
+Check "desktop icon" (Test-Path (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Buddy AI.lnk"))
+
+Start-Sleep 45
+Check "Buddy is still open after 45 seconds" ((Get-Buddy).Count -gt 0)
+
+$body = @{ model = "qwen2.5:0.5b"; stream = $false; messages = @(@{ role = "user"; content = "Say hello." }) } | ConvertTo-Json -Depth 4
+$reply = Invoke-RestMethod "http://127.0.0.1:11434/api/chat" -Method Post -Body $body -ContentType "application/json" -TimeoutSec 180
+Check "the installed model answers: $($reply.message.content)" ([bool]$reply.message.content)
+
+$u = Start-Process (Join-Path $App "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru -Wait
+Start-Sleep 3
+Check "uninstall reports success" ($u.ExitCode -eq 0)
+Check "Buddy is closed" ((Get-Buddy).Count -eq 0)
+Check "only the user's data is left" (-not (Get-ChildItem -LiteralPath $App -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin "data", "models" }))
+foreach ($name in "OLLAMA_KEEP_ALIVE", "OLLAMA_CONTEXT_LENGTH", "OLLAMA_KV_CACHE_TYPE", "LLAMA_ARG_CACHE_RAM") {
+    Check "$name is back to what it was" ([Environment]::GetEnvironmentVariable($name, "User") -eq $before[$name])
+}
+Write-Host "Clean install test passed."

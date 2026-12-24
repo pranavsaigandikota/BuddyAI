@@ -1107,10 +1107,14 @@ class Jarvis:
             state.set_status(Status.IDLE)
         bus.emit("boot_done", {"model": self.client.model, "voice": self.audio.speaker.engine_name, **stats})
         try:
-            from phone_chat import start_phone_chat
-            url = start_phone_chat(self)
-            if url:
-                bus.emit("toast", f"Phone chat: {url}")
+            from features import is_enabled
+
+            if is_enabled("phone"):
+                from phone_chat import start_phone_chat
+
+                url = start_phone_chat(self)
+                if url:
+                    bus.emit("toast", f"Phone chat: {url}")
         except Exception:
             log.exception("phone chat failed to start")
         await asyncio.Event().wait()

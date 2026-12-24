@@ -234,6 +234,11 @@ if ($Features -eq "all") {
     }
 }
 
+# An open Buddy would keep running the old version after an update, and lock files that need replacing.
+Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf("$Root\main.py", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+    ForEach-Object { Write-Host "Closing Buddy so it can be updated..."; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 # 5. Create Python 3.11 venv and install only selected dependencies
 Step "Setting up Python 3.11 and selected dependencies..."
 if (-not (Test-Path "$Root\.venv\Scripts\python.exe")) {
@@ -251,9 +256,7 @@ $pkgs.Add("pywin32>=308")
 $pkgs.Add("comtypes>=1.4")
 if ($selected["voice"]) {
     foreach ($p in @("faster-whisper>=1.1.1","silero-vad>=5.1.2","openwakeword>=0.6.0","webrtcvad-wheels>=2.0.14", "librosa>=0.9.1","setuptools>=69,<71","onnxruntime>=1.20","sounddevice>=0.5","soundfile>=0.12","piper-tts>=1.9")) { $pkgs.Add($p) }
-    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-        $pkgs.Add("f5-tts>=1.1.0")
-    }
+    # The cloned voice (F5-TTS) needs a CUDA build of PyTorch, several GB. It is optional: see TECHNICAL.md.
 }
 if ($selected["study"])   { $pkgs.Add("pypdf>=5.0"); $pkgs.Add("python-docx>=1.1") }
 if ($selected["browser"]) { $pkgs.Add("playwright>=1.50"); $pkgs.Add("pyautogui>=0.9.54"); $pkgs.Add("uiautomation>=2.0.29") }
@@ -302,6 +305,11 @@ if ($ShortcutDirectory) {
         (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Buddy AI.lnk"),
         "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Buddy AI.lnk"
     )
+}
+# BuddySetup.exe already adds a Start menu folder, so a second entry would only be a duplicate.
+$inStartMenu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
+if (-not $ShortcutDirectory -and (Test-Path -LiteralPath "$inStartMenu\Buddy AI\Buddy AI.lnk")) {
+    $targets = @($targets | Where-Object { $_ -ne "$inStartMenu\Buddy AI.lnk" })
 }
 foreach ($lnkPath in $targets) {
     $sc = $wsh.CreateShortcut($lnkPath)

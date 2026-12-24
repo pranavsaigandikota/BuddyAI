@@ -3,9 +3,13 @@ name: Build Buddy AI Installer
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test-and-build:
@@ -22,7 +26,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-core.txt pytest pywin32 comtypes
+          pip install -r requirements-core.txt pytest pyflakes pywin32 comtypes
           # The tests also cover the optional phone module (same packages as in features.py)
           pip install "fastapi>=0.115" "uvicorn[standard]>=0.30" "python-multipart>=0.0.9"
 
@@ -47,3 +51,50 @@ jobs:
             dist/BuddySetup.exe
             dist/Buddy-Windows.zip
             dist/BuddyAI/BuddyAI.exe
+
+  # A PC that has never had Buddy, Ollama or uv: install, look at what a new user gets, uninstall.
+  install-on-clean-windows:
+    needs: test-and-build
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: BuddyAI-Windows
+          path: out
+
+      - name: Install, use and uninstall
+        shell: powershell
+        run: ./scripts/test_clean_install.ps1 -Setup out/BuddySetup.exe
+
+      - name: Show the logs
+        if: always()
+        shell: powershell
+        run: Get-ChildItem "$env:LOCALAPPDATA\BuddyAI\logs","$env:TEMP\buddy-clean-install" -File -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 60 }
+
+  # Pushing a tag such as v0.2.0 publishes the files that the job above tested and built.
+  release:
+    needs: [test-and-build, install-on-clean-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: BuddyAI-Windows
+          path: out
+
+      - name: Publish the release
+        run: |
+          grep -q "^AppVersion=${TAG#v}\r\?$" installer/BuddySetup.iss || { echo "::error::AppVersion does not match $TAG"; exit 1; }
+          cp .github/release-notes.md notes.md
+          printf '\n**SHA-256**\n\n```\n%s\n```\n' "$(cd out && sha256sum BuddySetup.exe Buddy-Windows.zip)" >> notes.md
+          gh release create "$TAG" out/BuddySetup.exe out/Buddy-Windows.zip --verify-tag --latest --title "Buddy $TAG" --notes-file notes.md

@@ -237,6 +237,17 @@ class SapiVoice:
         return data
 
 
+def _cloned_voice_installed() -> bool:
+    """F5-TTS is an optional extra, and it only runs with a CUDA build of PyTorch."""
+    import importlib.util
+
+    if importlib.util.find_spec("f5_tts") is None:
+        return False
+    import torch
+
+    return torch.cuda.is_available()
+
+
 class Speaker:
     """Sentence queue -> synth thread -> callback playback. ``stop()`` is instant."""
 
@@ -286,7 +297,7 @@ class Speaker:
             return
         import hw_setup
 
-        if VOICE.engine == "f5" and hw_setup.gpu_voice_ok():
+        if VOICE.engine == "f5" and hw_setup.gpu_voice_ok() and _cloned_voice_installed():
             try:
                 bus.emit("boot", "Loading cloned voice (F5-TTS)...")
                 self.engine, self.engine_name = F5Voice(), "f5"

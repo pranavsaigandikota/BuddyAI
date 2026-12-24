@@ -21,7 +21,7 @@ $targets = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-O
     ($_.CommandLine -and $_.CommandLine -match [regex]::Escape("$ResolvedRoot\") -and $_.Name -match '^(pythonw?|BuddyAI)\.exe$')
 }
 foreach ($proc in $targets) {
-    if ($proc.ProcessId -ne $PID) {
+    if ($proc.ProcessId -ne $PID -and $proc.Name -notmatch '^unins\d+\.exe$') {    # the Windows uninstaller itself runs from here
         Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
     }
 }
@@ -59,7 +59,7 @@ function Restore-OllamaSettings($modelsKept) {
     if (-not (Test-Path -LiteralPath $stateFile)) { return }
     try { $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } catch { return }
     foreach ($entry in $state.applied.PSObject.Properties) {
-        if ($entry.Name -notmatch '^OLLAMA_[A-Z0-9_]+$') { continue }
+        if ($entry.Name -notmatch '^(OLLAMA|LLAMA_ARG)_[A-Z0-9_]+$') { continue }
         # Kept models would vanish from Ollama if it stopped looking in Buddy's folder.
         if ($entry.Name -eq "OLLAMA_MODELS" -and $modelsKept) { continue }
         if ([Environment]::GetEnvironmentVariable($entry.Name, "User") -ne $entry.Value) { continue }

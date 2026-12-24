@@ -79,7 +79,8 @@ def test_uninstall_restores_ollama_settings_it_changed(tmp_path):
     import winreg
 
     app = _app(tmp_path)
-    names = {"OLLAMA_BUDDYTEST_RESTORE": "ours", "OLLAMA_BUDDYTEST_CHANGED": "edited-by-user", "OLLAMA_BUDDYTEST_NEW": "ours"}
+    names = {"OLLAMA_BUDDYTEST_RESTORE": "ours", "OLLAMA_BUDDYTEST_CHANGED": "edited-by-user", "OLLAMA_BUDDYTEST_NEW": "ours",
+             "LLAMA_ARG_BUDDYTEST": "ours"}
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_ALL_ACCESS) as key:
         def read(name):
             try:
@@ -90,12 +91,14 @@ def test_uninstall_restores_ollama_settings_it_changed(tmp_path):
             for name, value in names.items():
                 winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
             (app / "data/install-state.json").write_text(json.dumps({
-                "previous": {"OLLAMA_BUDDYTEST_RESTORE": "before", "OLLAMA_BUDDYTEST_CHANGED": "before", "OLLAMA_BUDDYTEST_NEW": None},
+                "previous": {"OLLAMA_BUDDYTEST_RESTORE": "before", "OLLAMA_BUDDYTEST_CHANGED": "before", "OLLAMA_BUDDYTEST_NEW": None,
+                             "LLAMA_ARG_BUDDYTEST": None},
                 "applied": {**{n: "ours" for n in names}, "PATH": "ours"}}), encoding="utf-8-sig")
             _uninstall(app)
             assert read("OLLAMA_BUDDYTEST_RESTORE") == "before"
             assert read("OLLAMA_BUDDYTEST_CHANGED") == "edited-by-user"
             assert read("OLLAMA_BUDDYTEST_NEW") is None
+            assert read("LLAMA_ARG_BUDDYTEST") is None
         finally:
             for name in names:
                 if read(name) is not None:
@@ -118,3 +121,11 @@ def test_uninstall_stops_buddy_but_not_a_neighbouring_folder(tmp_path):
         for p in running:
             p.kill()
             p.wait()
+
+
+def test_installer_lets_setup_follow_uv_folder_links():
+    # Without this, setup started by the installer cannot open uv's Python: "untrusted mount point (os error 448)".
+    lines = (ROOT / "installer/BuddySetup.iss").read_text(encoding="utf-8").splitlines()
+    # 32-bit PowerShell cannot see nvidia-smi, so graphics cards went unnoticed.
+    assert sum(line.startswith('Filename: "{sysnative}') for line in lines) == 2
+    assert "RedirectionGuard=no" in lines and "PrivilegesRequired=lowest" in lines
