@@ -126,6 +126,14 @@ def recommended_num_ctx(specs: HardwareSpecs) -> int:
     return 4096 if specs.ram_gb >= 7.0 else 2048
 
 
+def is_tiny_model(model_name: str) -> bool:
+    """One billion parameters or fewer, going by the name. Long instructions confuse these."""
+    import re
+
+    m = re.search(r"(\d+(?:\.\d+)?)([bm])(?![a-z])", (model_name or "").lower().rpartition(":")[2])
+    return bool(m) and float(m.group(1)) <= (1.0 if m.group(2) == "b" else 1000)
+
+
 def model_fits_vram(model_name: str, specs: HardwareSpecs) -> bool:
     if specs.vram_gb < MIN_VRAM_GB:
         return False

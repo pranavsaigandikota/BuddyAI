@@ -8,18 +8,35 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+LIMIT_S = 240       # one file. The slowest takes well under a minute, so longer means it is stuck
 
 
 def run(path: Path) -> tuple[Path, int, str, float]:
     t0 = time.perf_counter()
-    r = subprocess.run([sys.executable, "-X", "utf8", "-m", "pytest", "-q", "-p", "no:cacheprovider", str(path)],
-                       cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    return path, r.returncode, r.stdout + r.stderr, time.perf_counter() - t0
+    # A file, not a pipe: a program started by a test can hold a pipe open, and then reading it never ends.
+    with tempfile.TemporaryFile() as out:
+        p = subprocess.Popen([sys.executable, "-X", "utf8", "-m", "pytest", "-v", "--tb=short", "-p", "no:cacheprovider",
+                              "-o", "faulthandler_timeout=90", str(path)],      # prints where a stuck test is waiting
+                             cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            code = p.wait(LIMIT_S)
+        except subprocess.TimeoutExpired:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            p.kill()
+            p.wait()
+            code = -1
+        out.seek(0)
+        text = out.read().decode("utf-8", "replace")
+    if code == -1:
+        text += f"\nERROR {path.name} was still running after {LIMIT_S} s and was stopped"
+    return path, code, text, time.perf_counter() - t0
 
 
 def main() -> int:
@@ -35,7 +52,7 @@ def main() -> int:
     for out in failed:
         print("\n" + out[-4000:])
         if os.environ.get("GITHUB_ACTIONS"):      # shows the reason on the build page without opening the log
-            print("::error title=Test failed::" + "%0A".join(re.findall(r"^(?:E  |FAILED|ERROR).*", out, re.M)[:12]).replace("\r", ""))
+            print("::error title=Test failed::" + "%0A".join(re.findall(r"^(?:E  |FAILED|ERROR|  File \"[^\"]*BuddyAI).*", out, re.M)[:12]).replace("\r", ""))
     print(f"\n{passed} passed, {len(failed)} file(s) failed, {time.perf_counter() - t0:.1f}s")
     return 1 if failed else 0
 

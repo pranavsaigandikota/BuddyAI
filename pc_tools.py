@@ -243,8 +243,40 @@ def set_routing_setting(key: str, value) -> None:
     _save_routing_cfg({key: value})
 
 
+def model_that_can_see(model: str) -> str | None:
+    """``model`` when it can look at images, otherwise the best installed one that can. None if there is none."""
+    import asyncio
+
+    from ollama_client import OllamaClient
+
+    async def look() -> str | None:
+        client = OllamaClient()
+        caps = await client.model_capabilities(model)
+        if caps is None or "vision" in caps:            # unknown on old Ollama versions: let the model try
+            return model
+        found = await client.find_model("vision")
+        return found["name"] if found else None
+
+    return asyncio.run(look())
+
+
 def chat_model() -> str:
     return routing_settings()["chat_model"]
+
+
+def choose_first_model() -> str:
+    """Until the user picks a model, start with the recommended one if it is already installed. Returns it, or ""."""
+    import os
+
+    import hw_setup
+
+    if _routing_cfg().get("chat_model") or os.environ.get("JARVIS_MODEL") or os.environ.get("BUDDY_MODEL"):
+        return ""
+    best = hw_setup.recommend_model(hw_setup.detect_specs()).chat_model
+    if best == LLM.model or not {best, f"{best}:latest"} & installed_models():
+        return ""
+    set_chat_model(best)
+    return best
 
 
 def set_chat_model(name: str) -> None:
@@ -478,7 +510,12 @@ def describe(name: str, args: dict) -> str:
 
 
 def _path(raw: str) -> Path:
-    p = Path(os.path.expandvars(os.path.expanduser((raw or "").strip().strip('"'))))
+    raw = (raw or "").strip().strip('"')
+    # "In my workspace" makes models guess /workspace/x or ~/workspace/x. Neither exists; there is one workspace folder.
+    guessed = re.match(r"(?:~|\.)?[/\\]*(?:my[ _-]?)?workspace(?:[/\\]+(.*))?$", raw, re.I)
+    if guessed:
+        raw = guessed.group(1) or "."
+    p = Path(os.path.expandvars(os.path.expanduser(raw)))
     return p if p.is_absolute() else DEFAULT_WORK_DIR / p
 
 
@@ -592,6 +629,33 @@ def _write_or_restore(p: Path, text: str) -> None:
         else:
             p.unlink(missing_ok=True)
         raise
+
+
+def text_to_copy(args: dict, said: str) -> str:
+    """What a file's new text may be copied from: the request, and the file as it is now."""
+    try:
+        p = _path(str(args.get("path") or ""))
+        if args.get("path") and p.is_file() and p.stat().st_size < 200_000:
+            return said + "\n" + p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    return said
+
+
+def fix_copied_words(content: str, said: str) -> str:
+    """Repair a slip of qwen3-vl: after a line break it doubles the first letter of a word it was told to write, so "eggs"
+    became "eegs" every time. Only touches a word the user never wrote, when they wrote the right one."""
+    words = {w for w in re.findall(r"[A-Za-z]{3,}", said or "")}
+
+    def repair(m: re.Match) -> str:
+        w = m.group(1)
+        if w in words or w[0] != w[1]:
+            return w
+        return next((u for u in (w[1:],) if u in words and not re.search(rf"\b{u}\b", content)),
+                    next((u for u in sorted(words) if u[0] == w[0] and u[2:] == w[2:] and len(u) == len(w)
+                          and not re.search(rf"\b{u}\b", content)), w))
+
+    return re.sub(r"(?<=\n)([A-Za-z]{3,})\b", repair, content)
 
 
 def write_file(path: str, content: str) -> str:
@@ -1142,6 +1206,8 @@ def run(
     if not isinstance(args, dict):
         return f"Bad arguments for {name}: expected an object."
 
+    if isinstance(args.get("content"), str):
+        args = {**args, "content": fix_copied_words(args["content"], text_to_copy(args, user_text))}
     prov = provenance if provenance is not None else Provenance.TRUSTED_USER
     tier = classify_risk(name, args)
     t0 = time.perf_counter()

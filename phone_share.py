@@ -26,6 +26,11 @@ for _d in (MEDIA_DIR, UPLOAD_DIR):
 _pending_images: list[str] = []
 
 
+def add_pending_images(images: list[str]) -> None:
+    """Show these base64 pictures to the model with the next request. Used by the desktop chat too."""
+    _pending_images.extend(images)
+
+
 def take_pending_images() -> list[str]:
     """Drain phone-attached images for the next brain turn (base64 JPEG)."""
     out = list(_pending_images)

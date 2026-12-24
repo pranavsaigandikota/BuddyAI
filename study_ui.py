@@ -275,7 +275,9 @@ class StudyPage(QWidget):
         sub = label("Buddy finds the official outline online, writes study notes that cover every objective with tips "
                     "and real practice questions, tutors you, and tells you when you're ready.", "caption", wrap=True)
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub.setMaximumWidth(460)
+        sub.setFixedWidth(460)
+        sub.ensurePolished()                                    # the height depends on the font from the stylesheet
+        sub.setMinimumHeight(sub.heightForWidth(460) + 24)      # a centred layout doesn't ask for it by itself
         v.addWidget(sub, 0, Qt.AlignmentFlag.AlignHCenter)
         v.addSpacing(10)
         b = QPushButton("New exam")

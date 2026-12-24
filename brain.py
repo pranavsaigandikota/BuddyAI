@@ -18,8 +18,9 @@ import threading
 import time
 
 from config import ANTILOOP, ASSISTANT_NAME, AUDIO, LLM, PERCEPTION
-from actions_mcp import explicit_action_request
+from actions_mcp import TOOL_FAILED, explicit_action_request
 from core import Status, bus, settings, state, wake_phrase
+import hw_setup
 import instant
 from ollama_client import OllamaClient
 
@@ -71,6 +72,18 @@ VIDEO_REQUEST = re.compile(
     r"|\bdexter(?:\s+morgan)?\b.{0,40}\bgangnam(?:\s+style)?\b"
     r"|\bgangnam(?:\s+style)?\b.{0,40}\bdexter(?:\s+morgan)?\b", re.I,
 )
+VIDEO_TALK = re.compile(r"\b(?:videos?|films?|clips?|footage|animat\w*|render\w*|youtube|gangnam|openjutsu|dance|dancing)\b", re.I)
+
+
+def tools_for(messages: list[dict], schemas: list[dict]) -> list[dict]:
+    """Offer the video tool only when video came up. Models otherwise turned "plan a movie night" into a video proposal."""
+    # Only what was said counts. The context block describes the screen, which often has a video on it.
+    said = " ".join(str(m.get("content") or "").rpartition("</context>")[2] for m in messages if m.get("role") != "system")
+    if VIDEO_TALK.search(said):
+        return schemas
+    return [s for s in schemas if (s.get("function") or {}).get("name") != "local_video"]
+
+
 VIDEO_APPROVAL = re.compile(r"(?:please )?(?:approve (?:the )?video|yes|go ahead|do it|looks good|render it)(?: please)?[.!]*", re.I)
 from pathlib import Path as _SkillPath
 SYSTEM_PROMPT += "\n" + (_SkillPath(__file__).parent / "skills/openjutsu-swap/SKILL.md").read_text(encoding="utf8").split("---", 2)[-1]
@@ -100,6 +113,11 @@ SCREEN_HINT = re.compile(
     r"what am i (doing|looking)|help (me )?with (this|that))\b",
     re.I,
 )
+MIC_QUESTION = re.compile(
+    r"(?:(?:hey|hi|hello|buddy|please)[ ,]+)*(?:can you hear me|(?:why )?(?:can(?:'?t|not)|don'?t|aren'?t|are|is|isn'?t)(?: you| it)?(?: not)? "
+    r"(?:hear|hearing|picking up)(?: me| my voice| what i(?:'?m| am) saying| anything| input)?|is (?:my|the|your) mic(?:rophone)? (?:on|working|ok|okay)|"
+    r"(?:check|test) (?:my|the|your) mic(?:rophone)?|why(?: is|'?s| isn'?t) (?:my|the) mic(?:rophone)? (?:not )?(?:working|on|picking up(?: input| anything| me)?))[ .?!]*",
+    re.I)
 CAMERA_HINT = re.compile(
     r"\b(camera|webcam|holding|in my hands?|look at me|see me|my (hand|desk|face|room|shirt)|on (my|the) desk|"
     r"this (board|chip|circuit|part|thing|object|component|wire|sensor|device|tool|book|note)|what am i holding|"
@@ -139,7 +157,7 @@ _CLAIM = re.compile(
     r"\b(opening|opened|is (now )?open|now open|playing|launch(ed|ing)|lowered|raised|increased|decreased|"
     r"turn(ed|ing) (it )?(up|down|on|off)|set (it |the volume |volume )?(to|at)|volume('s| is) (now )?(at|up|down)|"
     r"done|switch(ed|ing)|clos(ed|ing)|search(ed|ing)|typ(ed|ing)|pressed|muted|unmuted|paused|skipp(ed|ing)|"
-    r"started|saved|on it|"
+    r"started|saved|created|added|wrote|written|updated|deleted|renamed|moved|on it|"
     r"i('ll| will| am going to|'m going to) (now )?(open|play|set|turn|search|launch|start|go|put|change|type|close|do)|"
     r"let me (open|play|set|turn|search|launch|start|do|get)|(give|bear with) me a (moment|sec)|one (moment|sec))\b",
     re.I,
@@ -262,6 +280,9 @@ class Brain:
         self.loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task | None = None
         self._ambient: asyncio.Task | None = None
+        self._own_model: str | None = None      # the user's model while another one is borrowed
+        self._borrowed = ""
+        self.mic_report = lambda: ""               # set by Jarvis: what the microphone is doing, in words
         self._repeat_note = ""
         self._cut_carry: str | None = None  # unfinished sentence when a reply hit the token limit
         self._desktop_pending = ""
@@ -334,6 +355,9 @@ class Brain:
     # The system prompt (and tool schemas after it) never change, so Ollama reuses their KV cache
     # every turn; everything dynamic rides on the current user message instead.
     SYSTEM = {"role": "system", "content": SYSTEM_PROMPT}
+    # For models of 1B or less. qwen2.5:0.5b answered 33 of 36 simple questions right with this and 22 with the full prompt.
+    SHORT_SYSTEM = {"role": "system", "content": "You are Buddy, a friendly assistant on the user's own PC. Answer the "
+                                                 "question directly in one to three short sentences."}
 
     def _context_block(self, ws_text: str, memories: list, directive: str = "") -> str:
         parts = ["<context>", "Live workspace:\n" + ws_text]
@@ -382,11 +406,26 @@ class Brain:
             from phone_share import take_pending_images
             for img in take_pending_images():
                 imgs.append(img)
-                if "image from phone" not in notes:
-                    notes.append("image from phone")
+                if "attached picture" not in notes:
+                    notes.append("attached picture")
         except Exception:
             pass
         return imgs, " and ".join(notes)
+
+    def _borrow_model(self, found: dict, why: str) -> list[str]:
+        """Use another installed model for this one request. ``_return_model`` puts the user's choice back."""
+        if self._own_model is None:
+            self._own_model = self.client.model
+        self.client.model = self._borrowed = found["name"]
+        log.info("using %s for this request, because %s", found["name"], why)
+        bus.emit("toast", f"Using {found['name']} for this, because {why}.")
+        return found["capabilities"]
+
+    def _return_model(self) -> None:
+        # If the user picked a model in the meantime, that choice stays.
+        if self._own_model is not None and self.client.model == self._borrowed:
+            self.client.model = self._own_model
+        self._own_model = None
 
     # ---------------------------------------------------------------- one turn
     async def _turn(self, text: str, source: str) -> None:
@@ -405,9 +444,15 @@ class Brain:
                     import auto_runtime
 
                     report = await asyncio.to_thread(auto_runtime.verify_and_heal, self.client.host)
-                    reply = auto_runtime.spoken_report(report, self.client.model)
+                    reply = f"{auto_runtime.spoken_report(report, self.client.model)} {self.mic_report()}".strip()
                 except Exception as exc:
                     reply = f"I couldn't finish the self-check: {exc}"
+                self._speak_now(reply, turn_id)
+                self._remember_exchange(text, reply)
+                bus.emit("reply_done", reply)
+                return
+            if MIC_QUESTION.fullmatch(text.strip()) and self.mic_report():
+                reply = "I heard that. " * (source == "voice") + self.mic_report()
                 self._speak_now(reply, turn_id)
                 self._remember_exchange(text, reply)
                 bus.emit("reply_done", reply)
@@ -479,19 +524,42 @@ class Brain:
             caps = await self.client.model_capabilities()
             vision_ready = caps is not None and "vision" in caps
             explicit_screen = bool(re.search(r"\b(?:look|see|read|describe|check|what(?:'s| is)?(?: on)?)\b.{0,40}\b(?:screen|monitor)\b", text, re.I))
+            if not vision_ready and caps is not None:
+                # A sure request for a picture is worth waiting for. For a vaguer one, only switch if it will be quick.
+                import phone_share
+
+                sure = bool(phone_share._pending_images) or (explicit_screen and settings.screen_enabled) or (settings.camera_enabled and CAMERA_HINT.search(text)) or video_request
+                maybe = settings.screen_enabled and SCREEN_HINT.search(text)
+                if sure or maybe:
+                    borrowed = await self.client.find_model("vision", must_be_fast=not sure)
+                    if borrowed:
+                        caps = self._borrow_model(borrowed, "it can see")
+                        vision_ready = True
+                    elif phone_share.take_pending_images():     # empties the list, so a later request does not get them
+                        reply = ("None of your installed models can see pictures. Install one, such as qwen2.5vl:3b (about 3 GB), "
+                                 "in Tools & MCP, and I'll use it by myself.")
+                        self._speak_now(reply, turn_id)
+                        self._remember_exchange(text, reply)
+                        bus.emit("reply_done", reply)
+                        return
             if explicit_screen and not video_request and (not settings.screen_enabled or not vision_ready):
                 if not settings.screen_enabled:
                     reply = "Screen awareness is off. Turn it on in Computer settings if you want me to look."
                 elif caps is None:
                     reply = "I can't verify whether the current model can see images. Check that Ollama is reachable and try again."
                 else:
-                    reply = "The current model can't interpret screen images. Choose a vision-capable model in Settings to let me look."
+                    reply = ("None of your installed models can see images. Install one, such as qwen2.5vl:3b (about 3 GB), "
+                             "in Tools & MCP, and I'll use it by myself whenever you ask me to look.")
                 self._speak_now(reply, turn_id)
                 self._remember_exchange(text, reply)
                 bus.emit("reply_done", reply)
                 return
             if caps is not None and "tools" not in caps and explicit_action_request(text) and not video_request:
-                reply = "The current model can chat, but it can't use tools. Choose a tool-capable model in Settings for that task."
+                borrowed = await self.client.find_model("tools", also=("vision",) if vision_ready else ())
+                if borrowed:
+                    caps = self._borrow_model(borrowed, "it can use tools")
+            if caps is not None and "tools" not in caps and explicit_action_request(text) and not video_request:
+                reply = "None of your installed models can use tools. Install one, such as qwen3:4b, in Tools & MCP, and I'll use it by myself."
                 self._speak_now(reply, turn_id)
                 self._remember_exchange(text, reply)
                 bus.emit("reply_done", reply)
@@ -597,6 +665,8 @@ class Brain:
             long_form = wants_detail(text, settings.reply_style)
             directive = ("The user wants something long: give the COMPLETE story/text/explanation, as long as it needs, "
                          "in the requested format, including complete code when asked. Avoid filler." if long_form else "")
+            just_chat = (hw_setup.is_tiny_model(self.client.model) and not images and not explicit_action_request(text)
+                         and not self.pending_alerts)
             tool_calls_used = 0
             resamples = 0
             continuations = 0
@@ -612,15 +682,23 @@ class Brain:
                 if images:
                     user_msg["images"] = images
                 messages = [self.SYSTEM, *self.history, user_msg, *msgs_tail]
-                allow_tools = tool_calls_used < ANTILOOP.max_tool_calls_per_turn and (caps is None or "tools" in caps)
+                if just_chat:
+                    known = "What you know about the user: " + "; ".join(m.fmt() for m in memories[:3]) + "\n\n" if memories else ""
+                    user_msg["content"] = known + (directive + "\n\n" if directive else "") + user_text
+                    messages = [self.SHORT_SYSTEM, *self.history[-4:], user_msg, *msgs_tail]
+                allow_tools = not just_chat and tool_calls_used < ANTILOOP.max_tool_calls_per_turn and (caps is None or "tools" in caps)
                 # Action requests: hold speech until we know a tool really ran, so a made-up
                 # "Done, volume's at 40" is never spoken.
                 hold = (source != "camera" and tool_calls_used == 0 and explicit_action_request(text)
                         and not (long_form and not TYPE_INTO.search(text)))  # "tell me a story" is to be spoken, not done
+                last_result = next((m["content"] for m in reversed(msgs_tail) if m.get("role") == "tool"), "")
+                failed = explicit_action_request(text) and bool(TOOL_FAILED.match(last_result))
+                hold = hold or failed       # after "that wasn't saved" it could still say "Done, saved"
                 content, calls, repeated = await self._generate(
                     messages, allow_tools, turn_id,
                     gate=(not msgs_tail and not hold and resamples < ANTILOOP.max_resamples), t0=t0, hold=hold,
-                    temperature=0.1 if forced else None, long_form=long_form,
+                    temperature=0.1 if forced else 0.2 if hold else None,    # doing things needs accuracy: at 0.7 it wrote "eegs" into a file
+                    long_form=long_form,
                 )
                 if hold and not calls:
                     if claims_action(content) and not forced:
@@ -628,7 +706,9 @@ class Brain:
                         log.info("anti-hallucination: %r claims an action but no tool ran; retrying", content[:80])
                         bus.emit("reply_reset", None)
                         continue
-                    if claims_action(content):
+                    if failed and claims_action(content):
+                        content = f"That didn't work, so nothing was changed. {last_result[:200]}"
+                    elif claims_action(content):
                         content = "I didn't actually manage to do that. Want me to take control and try it step by step?"
                     self._speak_now(content, turn_id)
                 if repeated:
@@ -708,6 +788,7 @@ class Brain:
             bus.emit("reply_done", f"Error: {e}")
             self.speaker.say("Sorry, something went wrong on my side.", turn_id)
         finally:
+            self._return_model()
             self.speaker.end_turn(turn_id)
             self.idle.set()
             state.last_interaction = time.time()
@@ -790,11 +871,14 @@ class Brain:
         calls: list = []
         first_emitted = continuing
         done_reason = ""
-        tools = self.actions.schemas if allow_tools and not continuing else None
+        tools = tools_for(messages, self.actions.schemas) if allow_tools and not continuing else None
         resampling = any("repeated an earlier" in (m.get("content") or "") for m in messages[-3:])
         options = {"temperature": temperature if temperature is not None else min(1.0, LLM.temperature + (0.15 if resampling else 0.0))}
         if long_form or continuing:
             options["num_predict"] = LONG_FORM_TOKENS
+        if hold or long_form or continuing or any(m.get("role") == "tool" for m in messages):
+            # The penalties stop rambling in small talk, but they also punish copying: "eggs" was saved as "eegs".
+            options |= {"repeat_penalty": 1.0, "frequency_penalty": 0.0}
 
         def emit(pieces: list[str]) -> bool:
             nonlocal first_emitted
@@ -842,11 +926,14 @@ class Brain:
 
     async def prime(self) -> None:
         """Pre-fill Ollama's prompt cache with the system prompt + tool schemas so turn one is fast."""
+        if hw_setup.is_tiny_model(self.client.model):
+            await self.client.chat([self.SHORT_SYSTEM, {"role": "user", "content": "ping"}], options={"num_predict": 1})
+            return
         caps = await self.client.model_capabilities()
         await self.client.chat(
             [self.SYSTEM, {"role": "user", "content": "ping"}],
             options={"num_predict": 1},
-            tools=self.actions.schemas if caps is None or "tools" in caps else None,
+            tools=tools_for([], self.actions.schemas) if caps is None or "tools" in caps else None,
         )
 
     def announce(self, text: str) -> None:
@@ -1009,6 +1096,7 @@ class Jarvis:
         self.audio = AudioIO(on_utterance=self._on_utterance)
         self.brain = Brain(self.client, self.perception, self.memory, self.actions, self.audio.speaker)
         self.brain.loop = self.loop
+        self.brain.mic_report = self.audio.listener.why
         from computer_use import ComputerAgent
         from swarm import Swarm
 
@@ -1073,6 +1161,12 @@ class Jarvis:
         try:
             bus.emit("boot", "Connecting to Ollama...")
             ver = await self.client.version()
+            import pc_tools
+
+            first = await asyncio.to_thread(pc_tools.choose_first_model)
+            if first:
+                log.info("no model was chosen yet, so starting with %s, the best installed one for this PC", first)
+                bus.emit("first_model", first)
             model = await self.client.resolve_model()
             bus.emit("boot", f"Loading {model} into VRAM (Ollama {ver})...")
             t0 = time.perf_counter()

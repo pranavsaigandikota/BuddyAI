@@ -77,6 +77,7 @@ class Settings:
     reply_style: str = "balanced"
     app_palette: str = "olive"
     wake_phrase: str = ""
+    microphone: str = ""          # "" = automatic; otherwise a name from microphones.available()
     sfx_enabled: bool = True
     voice: str = "butcher"        # assets/voices/<voice>.wav
     agent_browser_visible: bool = False  # on = show the agents' browser (to sign in); off = agents run invisibly

@@ -61,6 +61,13 @@ def test_welcome_benchmark_and_health_popups_open(monkeypatch):
         try:
             window._maybe_show_setup_dialog()
             assert opened == ["Welcome to BuddyAI — Choose Setup Mode", "Buddy Hardware Benchmark & Model Setup"]
+            # The button on that popup: it must really switch the model, for every bot.
+            chosen = []
+            monkeypatch.setattr(workspace.pc_tools, "set_chat_model", chosen.append)
+            monkeypatch.setattr(workspace.pc_tools, "set_routing_setting", lambda *_a: None)
+            monkeypatch.setattr(workspace, "_save_json", lambda *_a: None)
+            window._apply_chat_model("some-model:4b", "think:8b", "code:7b")
+            assert chosen == ["some-model:4b"] and all(b["model"] == "some-model:4b" for b in window.bots)
             with patch.object(workspace.threading, "Thread"):       # the check itself is tested elsewhere
                 window._run_health_check_dialog()
             assert opened[-1] == "Buddy AI Health Check & Auto-Fix"

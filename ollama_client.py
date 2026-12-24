@@ -213,6 +213,33 @@ class OllamaClient:
         except (httpx.HTTPError, ValueError, TypeError):
             return None
 
+    async def find_model(self, need: str, also: tuple[str, ...] = (), must_be_fast: bool = False) -> dict | None:
+        """The best installed model that has the capability ``need`` (and ``also``), as name and capabilities."""
+        import hw_setup
+
+        specs, found = await asyncio.to_thread(hw_setup.detect_specs), []
+        try:
+            models = await self.list_models()
+        except (httpx.HTTPError, ValueError):
+            return None
+        for m in models:
+            name = m.get("name") or ""
+            if not name or _is_embed_model(name) or net_policy.is_remote_model(m):
+                continue
+            caps = await self.model_capabilities(name) or []
+            if not {need, *also} <= set(caps):
+                continue
+            gb = int(m.get("size") or 0) / 1e9
+            fits = specs.vram_gb >= hw_setup.MIN_VRAM_GB and gb * 1.2 + 1 <= specs.vram_gb
+            if must_be_fast and not fits:
+                continue
+            # On the graphics card a bigger model is better, up to a point. Off it, small is the only quick choice.
+            found.append(((fits, "tools" in caps, "thinking" not in caps, gb if fits and gb <= 9 else -gb), name, caps))
+        if not found:
+            return None
+        _, name, caps = max(found, key=lambda f: f[0])
+        return {"name": name, "capabilities": caps}
+
     async def resolve_model(self) -> str:
         """Pick the saved chat model, else universal default, else smallest compatible installed model."""
         raw_models = await self.list_models()
@@ -497,7 +524,9 @@ class OllamaClient:
                 finally:
                     await stream_ctx.__aexit__(None, None, None)
         finally:
-            self.model = orig_model
+            # This can run after the caller moved on, so never overwrite a model that was chosen in the meantime.
+            if self.model == active_model:
+                self.model = orig_model
 
     async def chat_with_fallback(
         self,

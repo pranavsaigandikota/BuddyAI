@@ -419,6 +419,11 @@ def _is_writable(path: Path) -> bool:
     return any(rp.is_relative_to(root.resolve()) for root in ACTIONS.write_roots if root.exists())
 
 
+# How our tools say that they did not do it.
+TOOL_FAILED = re.compile(r"(?:(?:tool )?error\b|not executed|failed\b|couldn't|could not|can't|cannot|which file\?|file not found|not found|verification failed|unknown (?:tool|action)"
+                         r"|blocked|refused|denied|not allowed)|[^\n]{0,300}\b(?:isn't allowed|nothing was saved|doesn't exist)\b", re.I)
+
+
 SEND_INTENT = re.compile(
     r"\b(reply|respond|send|forward|email (him|her|them|back)|message (him|her|them)|text (him|her|them)|"
     r"post|tweet|publish|share (it|this|with)|invite|rsvp|draft (a |an )?(reply|response|email|message))\b",
@@ -630,6 +635,13 @@ class ActionEngine:
                 "Not executed: the user didn't clearly ask for this action. Don't retry; briefly ask what they want "
                 "you to do."
             )
+        if (args.get("action") in {"read_file", "write_file", "append_file"} and not args.get("path")
+                and re.search(r"[^\\/\s]\.\w{1,8}$", str(args.get("target_app") or ""))):
+            args = {**args, "path": args["target_app"]}         # models sometimes put the file name there
+        if args.get("content"):
+            import pc_tools
+
+            args = {**args, "content": pc_tools.fix_copied_words(str(args["content"]), pc_tools.text_to_copy(args, user_text))}
         tier = classify_risk(name, args)
         cached = gate.check_duplicate(name, args)
         if cached is not None:
@@ -654,7 +666,7 @@ class ActionEngine:
             result = f"Tool error: {e}"
         dur_ms = (time.perf_counter() - t0) * 1000
         verified, _vmsg = verify_tool_result(name, args, result)
-        if verified:
+        if verified and not TOOL_FAILED.match(str(result)):     # a failure must be tried again, not repeated from memory
             gate.record_receipt(name, args, result)
         gate.store.log_run(
             turn_id="", tool=name, args=args, risk_tier=tier,
@@ -925,8 +937,11 @@ class ActionEngine:
             action = "read_file"
 
         if action in {"read_file", "write_file", "append_file"}:
+            import pc_tools
+
             raw = a.get("path") or ""
-            path = Path(os.path.expandvars(os.path.expanduser(raw))) if raw else await asyncio.to_thread(self._active_file)
+            # A bare file name goes to the workspace folder. It used to land in Buddy's own folder, which uninstalling deletes.
+            path = pc_tools._path(raw) if raw else await asyncio.to_thread(self._active_file)
             if not path:
                 return "Which file? I couldn't work it out from the active window."
             if action == "read_file":
@@ -936,7 +951,7 @@ class ActionEngine:
                 tail = "" if len(text) <= READ_LIMIT else f"\n... [truncated, {len(text)} chars total]"
                 return f"{path} ({len(text.splitlines())} lines):\n{text[:READ_LIMIT]}{tail}"
             if not _is_writable(path):
-                return f"Writing to {path} isn't allowed (outside the permitted folders)."
+                return f"Writing to {path} isn't allowed, so nothing was saved. Use just the file name to save it in {pc_tools.DEFAULT_WORK_DIR}."
             path.parent.mkdir(parents=True, exist_ok=True)
             if path.exists():
                 backup = path.with_name(path.name + ".jarvis.bak")

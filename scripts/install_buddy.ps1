@@ -57,7 +57,10 @@ if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
     } else {
         $setup = "$env:TEMP\OllamaSetup.exe"
         Invoke-WebRequest -Uri "https://ollama.com/download/OllamaSetup.exe" -OutFile $setup
-        $installer = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/NORESTART" -Wait -PassThru
+        # Not -Wait: that also waits for the Ollama app, which the installer starts and which never ends.
+        $installer = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/NORESTART" -PassThru
+        $null = $installer.Handle       # without this, ExitCode stays empty
+        $installer.WaitForExit()
         if ($installer.ExitCode -ne 0) { throw "Ollama installation failed (exit code $($installer.ExitCode))." }
     }
     Refresh-Path
@@ -78,7 +81,7 @@ if ($ollamaVerText -match '(\d+)\.(\d+)(?:\.(\d+))?') {
             } elseif (-not $SkipModelDownload) {
                 $setup = "$env:TEMP\OllamaSetup.exe"
                 Invoke-WebRequest -Uri "https://ollama.com/download/OllamaSetup.exe" -OutFile $setup
-                Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/NORESTART" -Wait | Out-Null
+                (Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/NORESTART" -PassThru).WaitForExit()
             }
             Refresh-Path
         } catch {

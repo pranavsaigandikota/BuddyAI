@@ -35,7 +35,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QAbstractButton, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from config import ASSISTANT_NAME, AUDIO, DATA_DIR, LLM, VOICE
@@ -1164,7 +1164,7 @@ class WorkspaceWindow(QWidget):
         resource_monitor.monitor.subscribe(self.resource_state.emit)
         resource_monitor.monitor.start()
         instant.warm()
-        for ev in ("user_text", "reply_delta", "reply_reset", "reply_done", "status", "jobs", "routines", "hint", "settings"):
+        for ev in ("user_text", "reply_delta", "reply_reset", "reply_done", "status", "jobs", "routines", "hint", "settings", "first_model"):
             bus.on(ev, lambda payload, e=ev: self.jarvis_event.emit(e, payload))
 
         self._save_timer = QTimer(self, singleShot=True, interval=500)
@@ -1189,7 +1189,9 @@ class WorkspaceWindow(QWidget):
         self._refresh_footer()
         self._check_ollama()
         self._health_timer.start()
-        QTimer.singleShot(600, self._maybe_show_setup_dialog)
+        self._first_model_chosen(pc_tools.chat_model())     # it may have been chosen while this window was being built
+        if not os.environ.get("BUDDY_NO_SETUP_POPUP"):      # tests: nobody is there to click it away
+            QTimer.singleShot(600, self._maybe_show_setup_dialog)
 
     def set_jarvis(self, jarvis_ref) -> None:
         self.jarvis = jarvis_ref
@@ -1197,6 +1199,14 @@ class WorkspaceWindow(QWidget):
         if self.jarvis is not None and getattr(self.jarvis, "client", None) is not None:
             self.jarvis.client.model = pc_tools.chat_model()
         self._refresh_footer()
+
+    def _first_model_chosen(self, model_name: str) -> None:
+        """Buddy picked its own first model at start. The other agents would otherwise stay on the tiny default."""
+        for b in self._personas():
+            if b["model"] == LLM.model and not b.get("model_picked"):
+                b["model"] = model_name
+        self._save_all()
+        self._update_header()
 
     def _apply_chat_model(self, model_name: str, reasoning_model: str | None = None, coding_model: str | None = None) -> None:
         pc_tools.set_chat_model(model_name)
@@ -1206,7 +1216,7 @@ class WorkspaceWindow(QWidget):
             pc_tools.set_routing_setting("coding_model", coding_model)
         for b in self.bots:
             b["model"] = model_name
-        self._save_bots()
+        self._save_all()
         if self.jarvis is not None and getattr(self.jarvis, "client", None) is not None:
             self.jarvis.client.model = model_name
             try:
@@ -1215,8 +1225,11 @@ class WorkspaceWindow(QWidget):
                 self.jarvis.client.num_ctx = hw_setup.recommended_num_ctx(hw_setup.detect_specs())
             except Exception:
                 pass
+            if hasattr(self.jarvis, "brain") and getattr(self.jarvis, "loop", None) is not None:
+                # Load it now, so the first question does not wait for it.
+                asyncio.run_coroutine_threadsafe(self.jarvis.brain.prime(), self.jarvis.loop)
         self.models = list_chat_models()
-        self._refresh_header()
+        self._update_header()
         self._refresh_footer()
         if self.pages.currentWidget() is self.tools_page:
             self._fill_tools()
@@ -1343,7 +1356,6 @@ class WorkspaceWindow(QWidget):
 
     def _open_setup_dialog(self) -> None:
         import hw_setup
-        from PyQt6.QtWidgets import QProgressBar
 
         specs = hw_setup.detect_specs()
         rec = hw_setup.recommend_model(specs)
@@ -1553,6 +1565,8 @@ class WorkspaceWindow(QWidget):
             b.setdefault("messages", [])
             if b["kind"] == "persona":
                 b.setdefault("model", LLM.model)
+                if b["model"] == LLM.model and not b.get("model_picked"):   # nobody chose it, so use what Buddy uses
+                    b["model"] = pc_tools.chat_model() or LLM.model
                 b.setdefault("instructions", f"You are {b['name']}, a helpful assistant.")
         return bots
 
@@ -2387,7 +2401,7 @@ class WorkspaceWindow(QWidget):
         if model.findText(conv["model"]) < 0:
             model.addItem(conv["model"])
         model.setCurrentText(conv["model"])
-        model.currentTextChanged.connect(lambda m: self._persona_changed(model=m))
+        model.currentTextChanged.connect(lambda m: self._persona_changed(model=m, model_picked=True))
         v.addWidget(model)
         v.addWidget(group_label("Access"))
         card, cv = make_card()
@@ -2830,6 +2844,16 @@ class WorkspaceWindow(QWidget):
             if self.jarvis is None:
                 self._show_hint(f"{self._conv(key)['name']} isn't running. Open Buddy from its shortcut.")
                 return
+            pictures = [a["data"] for a in self.attachments if a["kind"] == "image"]
+            if any(a["kind"] == "screen" for a in self.attachments):
+                shot = capture_screen_b64()
+                if shot:
+                    pictures.append(shot)
+            if pictures:
+                import phone_share
+
+                phone_share.add_pending_images(pictures)
+                text = text or "What is in this picture?"
             self.composer.clear()
             self.attachments = []
             self._fill_chips()
@@ -2896,6 +2920,15 @@ class WorkspaceWindow(QWidget):
             model, task_label, should_offload = default_model, "", False
         else:
             model, task_label, should_offload = pc_tools.pick_model(last_user, default_model, deep=deep)
+            if images:
+                seeing = pc_tools.model_that_can_see(model)
+                if seeing is None:
+                    msg = ("None of your installed models can see images. Install one, such as qwen2.5vl:3b (about 3 GB), "
+                           "in Tools & MCP, and I'll use it by myself.")
+                    self.stream_started.emit(key, bot["id"], sender)
+                    self.stream_finished.emit(key, bot["id"], sender, msg)
+                    return msg
+                model = seeing
         eff_ctx = pc_tools.effective_ctx()
         res_note = ""
         if not use_cloud and not deep and not should_offload:
@@ -3307,6 +3340,9 @@ class WorkspaceWindow(QWidget):
 
     def _on_jarvis_event(self, name: str, payload) -> None:
         jarvis = self._conv(JARVIS_KEY)
+        if name == "first_model":
+            self._first_model_chosen(payload)
+            return
         if name == "user_text":
             shown = (
                 "(you waved at the camera)" if payload.startswith("[Gesture]")
@@ -3645,7 +3681,7 @@ class WorkspaceWindow(QWidget):
         m_btn.clicked.connect(self._open_mode_wizard)
         info = modes.mode_manager.summary()
         card_row(mcv, f"Active mode: {info['label']}", m_btn, glyph="shield",
-                 sub=f"Workspace: {info['workspace']}")
+                 sub="Workspace: " + str(info["workspace"]).replace("\\", "\\\u200b"))      # may wrap after a folder
         net = net_policy.current()
         offline_sw = Switch(net.offline)
         offline_sw.setEnabled(not net.managed)
@@ -3703,6 +3739,104 @@ class WorkspaceWindow(QWidget):
 
         self._voice_settings(self.settings_body)
 
+    def _microphone_row(self, content) -> None:
+        import microphones
+
+        listener = getattr(getattr(self.jarvis, "audio", None), "listener", None)
+        try:
+            mics = microphones.available()
+        except Exception:
+            logging.getLogger("jarvis.workspace").exception("could not list microphones")
+            mics = []
+        mic_box = QComboBox()
+        mic_box.addItem("Automatic", "")
+        for m in mics:
+            mic_box.addItem(m["name"] + ("  (Windows default)" if m["default"] else ""), m["name"])
+        if settings.microphone and mic_box.findData(settings.microphone) < 0:
+            mic_box.addItem(f"{settings.microphone}  (not connected)", settings.microphone)
+        mic_box.setCurrentIndex(max(0, mic_box.findData(settings.microphone)))
+        mic_box.currentIndexChanged.connect(lambda i: settings.set("microphone", mic_box.itemData(i)) if i >= 0 else None)
+        find = QPushButton("Find my mic")
+        find.setEnabled(listener is not None and settings.mic_enabled)
+        controls = QWidget()
+        row = QHBoxLayout(controls)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(mic_box)
+        row.addWidget(find)
+        card_row(content, "Microphone", controls, glyph="mic",
+                 sub="Automatic uses the Windows default and moves on if it is silent. After plugging in a new one, restart Buddy.")
+
+        class _Found(QObject):
+            done = pyqtSignal(str)
+
+        found = _Found(controls)
+
+        def on_found(name: str) -> None:
+            find.setText("Find my mic")
+            find.setEnabled(True)
+            if name:
+                mic_box.setCurrentIndex(max(0, mic_box.findData(name)))
+            self._show_hint(f"{name} hears you best, so I'm using it." if name else
+                            "No microphone heard anything. Check that one is plugged in and not muted.")
+
+        found.done.connect(on_found)
+
+        def search() -> None:
+            name = ""
+            try:
+                name = listener.find_microphone()
+            except Exception:
+                logging.getLogger("jarvis.workspace").exception("finding a microphone failed")
+            try:
+                found.done.emit(name)
+            except RuntimeError:
+                pass                                    # the settings page was closed meanwhile
+
+        def start() -> None:
+            find.setText("Keep talking…")
+            find.setEnabled(False)
+            threading.Thread(target=search, daemon=True).start()
+
+        find.clicked.connect(start)
+
+        level = QProgressBar()
+        level.setRange(0, 100)
+        level.setTextVisible(False)
+        level.setFixedSize(160, 8)
+        now = label("", "caption")
+        meter = QWidget()
+        mrow = QHBoxLayout(meter)
+        mrow.setContentsMargins(0, 0, 0, 0)
+        mrow.addWidget(now)
+        mrow.addWidget(level)
+        why = label("", "caption", wrap=True)
+        why.setContentsMargins(16, 0, 16, 12)
+        card_row(content, "What Buddy hears", meter, sub="Talk normally. The bar should move.")
+        content.addWidget(why)
+
+        def tick() -> None:
+            on = listener is not None and settings.mic_enabled
+            now.setText((listener.mic_name or "Starting…") if on else "Microphone is off")
+            level.setValue(min(100, int(600 * listener.level)) if on else 0)
+            why.setText(listener.why() if listener is not None else "Open Buddy from its shortcut to use the microphone.")
+
+        timer = QTimer(meter)
+        timer.timeout.connect(tick)
+        timer.start(120)
+        tick()
+
+        forget = QPushButton("Forget my voice")
+
+        def forget_voice() -> None:
+            from voiceprint import gate
+
+            gate.reset()
+            forget.setText("Forgotten")
+
+        forget.clicked.connect(forget_voice)
+        card_row(content, "Learned voice", forget, sub="Buddy learns who says the wake phrase and then ignores others. Reset it if Buddy ignores you.")
+
     def _voice_settings(self, body=None) -> None:
         if body is None:
             body = self.tools_body
@@ -3732,10 +3866,17 @@ class WorkspaceWindow(QWidget):
         phrase_row.addWidget(phrase)
         phrase_row.addWidget(save)
         card_row(content, "Wake phrase", phrase_controls, sub="Say this to start a conversation.")
+        self._microphone_row(content)
         choices = QComboBox()
-        for name in VOICE.available():
+        from audio_io import _cloned_voice_installed
+
+        cloned = _cloned_voice_installed()
+        for name in VOICE.available() if cloned else ():
             choices.addItem(name.title(), name)
-        for index, path in enumerate(sorted((DATA_DIR / "voice_clips").glob("imported-*/reference.wav")), 1):
+        if not cloned:                                  # these names would do nothing, so do not offer them
+            choices.addItem("Standard voice", settings.voice)
+            choices.setEnabled(False)
+        for index, path in enumerate(sorted((DATA_DIR / "voice_clips").glob("imported-*/reference.wav")) if cloned else (), 1):
             choices.addItem(f"Imported voice {index}", path.parent.name)
         choices.setCurrentIndex(choices.findData(settings.voice))
         choices.currentIndexChanged.connect(lambda index: settings.set("voice", choices.itemData(index)) if index >= 0 else None)

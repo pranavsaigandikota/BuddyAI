@@ -20,7 +20,7 @@ def test_visuals_only_capture_when_needed_and_supported():
 
 def test_prime_omits_tools_for_text_only_model():
     from brain import Brain
-    client = SimpleNamespace(model_capabilities=AsyncMock(return_value=["completion"]), chat=AsyncMock())
+    client = SimpleNamespace(model="text:8b", model_capabilities=AsyncMock(return_value=["completion"]), chat=AsyncMock())
     brain = SimpleNamespace(client=client, SYSTEM={"role": "system", "content": "test"}, actions=SimpleNamespace(schemas=[{"tool": "example"}]))
     asyncio.run(Brain.prime(brain))
     assert client.chat.await_args.kwargs["tools"] is None

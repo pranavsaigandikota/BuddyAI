@@ -25,7 +25,8 @@ from typing import Callable
 import numpy as np
 import sounddevice as sd
 
-from config import AUDIO, VOICE
+import microphones
+from config import AUDIO, DATA_DIR, VOICE
 from core import Status, bus, settings, state, wake_phrase
 
 log = logging.getLogger("jarvis.audio")
@@ -475,7 +476,14 @@ class Listener(threading.Thread):
         self._noise_rms = AUDIO.speech_rms_min / 3
         self._reject_until = 0.0            # cooldown after ignored ambient / no-wake clips
         self._stt_q: queue.Queue = queue.Queue()
+        self.mic_name = ""                  # what is open right now
+        self._stream_lock = threading.RLock()
+        self._mic_search = False
+        self._next_search = 0.0
+        self._silent_since = 0.0
+        self._has_heard: set[str] = set()       # microphones that delivered sound since Buddy started
         bus.on("setting:mic_enabled", self._on_mic_toggle)
+        bus.on("setting:microphone", lambda _name: self.use_microphone())
         bus.on("speech_done", lambda _: self._open_follow_up())
 
     # ---------------------------------------------------------------- setup
@@ -532,33 +540,118 @@ class Listener(threading.Thread):
             if state.status in (Status.LISTENING, Status.IDLE):
                 state.set_status(Status.IDLE, "mic muted")
 
-    def _open_stream(self) -> None:
-        if self._stream is not None:
-            return
-        try:
-            self._stream = sd.InputStream(
-                samplerate=AUDIO.sample_rate, channels=1, dtype="float32", blocksize=AUDIO.frame_samples,
-                callback=self._callback, device=AUDIO.input_device,
-            )
-            self._stream.start()
-            log.info("microphone open")
-        except Exception as e:
-            self._stream = None
-            log.error("microphone failed: %s", e)
-            bus.emit("toast", f"Microphone unavailable: {e}")
+    def _open_stream(self, mic: dict | None = None) -> None:
+        with self._stream_lock:
+            if self._stream is not None:
+                return
+            tries = []
+            try:
+                if AUDIO.input_device is None:
+                    mic = mic or microphones.pick(settings.microphone)
+                    tries = [mic] if mic else []
+            except Exception as e:
+                log.warning("could not list microphones: %s", e)
+            # The last try is whatever Windows gives a program that does not ask for a particular one.
+            for m in [*tries, {"index": AUDIO.input_device, "name": "Windows default"}]:
+                try:
+                    self._stream = microphones.open_stream(m["index"], AUDIO.sample_rate, AUDIO.frame_samples, self._callback)
+                    self.mic_name, self._silent_since = m["name"], time.monotonic()
+                    log.info("microphone open: %s", m["name"])
+                    if settings.microphone and m["name"] != settings.microphone:
+                        bus.emit("toast", f"{settings.microphone} isn't available, so I'm using {m['name']}.")
+                    return
+                except Exception as e:
+                    log.error("microphone failed (%s): %s", m["name"], e)
+                    error = e
+            bus.emit("toast", f"Microphone unavailable: {error}")
 
     def _close_stream(self) -> None:
-        s, self._stream = self._stream, None
-        if s is not None:
-            s.stop()
-            s.close()
-            log.info("microphone closed")
+        with self._stream_lock:
+            s, self._stream = self._stream, None
+            if s is not None:
+                try:
+                    s.stop()
+                    s.close()
+                except Exception as e:              # it may have been unplugged
+                    log.info("microphone did not close cleanly: %s", e)
+                log.info("microphone closed")
+
+    def use_microphone(self, mic: dict | None = None) -> None:
+        """Switch at once, to ``mic`` or to the one in the settings."""
+        if settings.mic_enabled:
+            with self._stream_lock:
+                self._close_stream()
+                self._open_stream(mic)
+
+    def find_microphone(self) -> str:
+        """Try every microphone while the user talks and keep the one that hears best. Returns its name, or ""."""
+        with self._stream_lock:
+            self._close_stream()
+            try:
+                best = microphones.loudest(3.0)
+            finally:
+                if settings.mic_enabled:
+                    self._open_stream()
+        if best:
+            settings.set("microphone", best["name"])
+        return best["name"] if best else ""
+
+    def _watch_microphone(self, clock: float, rms: float | None) -> None:
+        """In Automatic, leave a microphone that delivers nothing at all."""
+        if rms is not None and rms > microphones.DEAD_RMS:
+            self._silent_since = clock
+            self._has_heard.add(self.mic_name)
+        if self.mic_name in self._has_heard:
+            return              # it works. Microphones with noise removal send pure silence in a quiet room
+        if settings.microphone or AUDIO.input_device is not None or not settings.mic_enabled or self._mic_search:
+            return
+        if clock - self._silent_since < 8 or clock < self._next_search:
+            return
+        self._mic_search, self._next_search = True, clock + 120
+
+        def search() -> None:
+            try:
+                old = self.mic_name
+                best = microphones.loudest(skip=old)
+                if best:
+                    self.use_microphone(best)
+                    bus.emit("toast", f"{old or 'Your microphone'} is silent, so I switched to {best['name']}.")
+                else:
+                    bus.emit("toast", "I can't hear any microphone. Check that one is plugged in and not muted.")
+            except Exception:
+                log.exception("looking for a working microphone failed")
+            finally:
+                self._silent_since = time.monotonic()
+                self._mic_search = False
+
+        threading.Thread(target=search, name="mic-search", daemon=True).start()
 
     def _callback(self, indata, frames, _t, _status) -> None:
         try:
             self._frames.put_nowait(indata[:, 0].copy())
         except queue.Full:
             pass
+
+    def why(self) -> str:
+        """One plain sentence about what the microphone is doing right now."""
+        if not settings.mic_enabled:
+            return "The microphone is turned off."
+        if self._stream is None:
+            return "No microphone could be opened. Check that one is plugged in and that Windows lets apps use it."
+        name = self.mic_name or "The microphone"
+        if time.monotonic() - self._silent_since > 5:
+            if self.mic_name in self._has_heard:
+                return f"{name} works, but hears nothing right now. If you are talking, it may be muted."
+            return f"{name} is connected but completely silent. It may be muted or switched off."
+        if self.speaker.playing:
+            return "I'm talking, so I'm not listening for commands yet."
+        if self._stt_q.unfinished_tasks:
+            return "I heard you and I'm working out the words."
+        if self.mode == "recording":
+            return "I can hear you."
+        if settings.wake_word_required and self.mode != "armed":
+            return f"{name} works. I'm waiting for \u201c{wake_phrase()}\u201d."
+        return f"{name} works. I'm listening, just talk."
 
     # ---------------------------------------------------------------- state machine
     def arm(self, seconds: float | None = None, by: str = "wake") -> None:
@@ -606,6 +699,7 @@ class Listener(threading.Thread):
                     if self.armed_by != "follow_up":
                         bus.emit("listen_timeout", None)
             if frame is None:
+                self._watch_microphone(clock, None)
                 if self.mode == "recording" and clock - last_frame_at >= 1.0:
                     self.mode = "idle"
                     rec.clear()
@@ -621,6 +715,7 @@ class Listener(threading.Thread):
             now = time.time()
             rms = float(np.sqrt(np.mean(frame**2)))
             self.level = 0.8 * self.level + 0.2 * rms
+            self._watch_microphone(clock, rms)
             prob = float(self.vad(self.torch.from_numpy(frame), AUDIO.sample_rate).item())
             # Half-duplex: while Buddy is generating/speaking (and briefly after) the mic is not
             # treated as user speech, so its own voice can never become a command.
@@ -810,9 +905,12 @@ class Listener(threading.Thread):
                 accept, why = gate.evaluate(audio, said_wake=bool(prefix.match(raw)) and not doubtful)
             except Exception:
                 log.exception("speaker verification failed")
-                accept, why = False, "speaker verification unavailable"
+                # Without a learned voice there is nothing to protect, so a broken filter must not make Buddy deaf.
+                accept, why = not (DATA_DIR / "voiceprint.npz").exists(), "speaker verification unavailable"
             if not accept:
                 log.info("voice filter dropped clip (%s)", why)
+                if not needs_wake or prefix.match(raw):
+                    bus.emit("toast", "I heard someone, but not the voice I learned. If that was you, choose Settings → Forget my voice.")
                 self._reject_until = time.time() + AUDIO.reject_cooldown_s
                 if state.status == Status.TRANSCRIBING:
                     state.set_status(Status.IDLE)

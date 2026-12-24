@@ -10,6 +10,11 @@ Buddy is a free assistant that runs on your own Windows PC. This version fixes s
 - If the model engine fails or crawls because the graphics card is full, Buddy moves the model to the processor and tries again.
 - New tools for adding to and copying files, and a guard against overwriting a file with much less text.
 - Offline mode that you can check yourself.
+- Buddy switches by itself to a model that can see when you ask about your screen or a picture, and back afterwards.
+- Choose your microphone in Settings, or let **Find my mic** do it. Buddy can tell you why it doesn't hear you.
+- Buddy listens to new users straight away. The voice filter used to ignore them.
+- Pictures you attach in Buddy's main chat are now really sent to the model.
+- New files go to your **BuddyAI Workspace** folder in Documents, and Buddy no longer says "Done" when saving failed.
 - If setup fails, it says why, keeps a log and can be finished later. Your own Ollama settings are kept.
 
 **Install:** download and run `BuddySetup.exe`. You need Windows 10 or 11, internet for setup and about 8 GB of memory. To update from v0.1.1, run it over the old version. Your chats and settings stay.

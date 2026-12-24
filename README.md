@@ -4,6 +4,8 @@ BuddyAI is a free, open-source Windows assistant. Talk or type to a local model,
 
 [Download Windows setup](https://github.com/pranavsaigandikota/BuddyAI/releases/latest/download/BuddySetup.exe) · [Low-end PC setup](#on-a-low-end-pc) · [Technical guide](TECHNICAL.md)
 
+![Buddy planning a movie night in a chat, running on this PC](docs/buddy-chat.png)
+
 ## Get started
 
 **You need:** Windows 10 or 11, an internet connection for setup, and about 8 GB of memory or more. A graphics card is optional.
@@ -31,7 +33,7 @@ You can start with text chat on the CPU. Add voice, vision, and other modules as
 | A slow PC and a faster one at home | Run Ollama on the faster PC and set `BUDDY_OLLAMA_HOST=http://<its address>:11434` on the slow one. Ollama has no password, so do this only on a network you trust. |
 | Voice without a dedicated GPU | Install the **Voice** module. Buddy can use **Whisper base.en** for English transcription on the CPU and **Piper** for spoken replies. In voice chat, speaking can interrupt Buddy. Headphones can help if it hears its own playback. |
 | A lighter workload | Leave **Think** off for everyday questions and install only the modules you use. The sidebar shows memory use and has **Pause**. Buddy can reduce its workload under resource pressure. |
-| Screen help or desktop control | Screen images need a vision-capable model. Desktop cursor work also needs compatible tools and is more demanding than chat. Use **Computer → Senses** to turn off screen awareness if you mainly want chat. |
+| Screen help or desktop control | Screen images need a vision-capable model. If you have one installed, Buddy switches to it for that question and then switches back. Desktop cursor work also needs compatible tools and is more demanding than chat. Use **Computer → Senses** to turn off screen awareness if you mainly want chat. |
 
 ## Keep it offline, and check that it is
 
@@ -76,6 +78,8 @@ On our fast desktop with the graphics card unused, **gpt-oss 20B** passed 11 of 
 - **Files, study, and integrations.** Work with local files, study from supported documents, and add available integrations from **Tools & MCP**. Some integrations require credentials or provider setup.
 - **Chat history and file undo.** Right-click a message to edit it or rewind the conversation. **History** restores chat backups and offers undo for recorded file changes. File undo stops if a file has changed since Buddy's action. Deleting a whole folder always asks, even after **Approve all**.
 - **Optional extras.** Connect a phone through Tailscale, import a voice clip (needs an NVIDIA graphics card and [extra setup](TECHNICAL.md)), or review a video proposal before rendering. Video requires a separately configured runtime and models.
+
+**Buddy doesn't hear you?** Ask it *“Why can't you hear me?”*, or open **Settings → Microphone**. A bar shows what Buddy hears, you can pick a microphone, and **Find my mic** tries each one while you talk. On Automatic, Buddy leaves a microphone that is completely silent.
 
 Press **Ctrl+Alt+J** to show or hide Buddy, **Ctrl+Alt+M** to mute the microphone, **Ctrl+Alt+Space** for push-to-talk, or **Ctrl+Alt+X** to stop. Ask **“Diagnose yourself”** to check Ollama and the active model's capabilities.
 

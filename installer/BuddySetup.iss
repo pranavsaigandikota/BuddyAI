@@ -5,7 +5,7 @@
 AppId={{8E3C6B14-5A2F-4F4A-9B88-BUDDYAI00001}
 AppName=Buddy AI
 AppPublisher=Buddy AI
-AppVersion=0.2.0
+AppVersion=0.2.1
 UninstallDisplayIcon={app}\assets\buddy.ico
 UninstallDisplayName=Buddy AI
 DefaultDirName={localappdata}\BuddyAI

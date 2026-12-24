@@ -2,7 +2,7 @@
 
 Each finished utterance is embedded with a speaker encoder (Resemblyzer) and
 compared with the voice that has been saying the wake word. Other speakers are
-dropped before they become a command. The print is learned from the first few
+dropped before they become a command, once the print is complete. The print is learned from the first few
 accepted wake-word clips and saved in ``data/voiceprint.npz``.
 """
 from __future__ import annotations
@@ -103,7 +103,7 @@ class VoiceGate:
         """Return (accept, reason). Wake-word clips from the target voice enroll the print."""
         emb = self.embed(audio)
         if emb is None:
-            return False, "too_short"
+            return (False, "too_short") if self.ready else (True, "too short to compare")
         with self._lock:
             n = len(self.samples)
             sim = self._sim(emb)
@@ -112,10 +112,8 @@ class VoiceGate:
                     self._add(emb)
                     log.info("voice enroll %d/%d", len(self.samples), AUDIO.voice_enroll_samples)
                     return True, "enrolling"
-                if n >= 1 and sim >= AUDIO.voice_match_learning:
-                    return True, f"learning sim={sim:.2f}"
-                log.info("ignored other voice while learning (sim %.2f)", sim)
-                return False, f"learning_reject sim={sim:.2f}"
+                # Too little is known yet to turn anyone away. Rejecting here made Buddy deaf to every new user.
+                return True, f"still learning sim={sim:.2f}"
             if sim >= AUDIO.voice_match_min:
                 if sim >= 0.86:
                     self.centroid = 0.92 * self.centroid + 0.08 * emb
