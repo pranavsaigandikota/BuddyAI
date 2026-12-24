@@ -12,6 +12,7 @@ namespace BuddyAI
         {
             string root = AppDomain.CurrentDomain.BaseDirectory;
             string pythonw = Path.Combine(root, ".venv", "Scripts", "pythonw.exe");
+            string setupDone = Path.Combine(root, ".venv", "setup-complete");
             string mainPy = Path.Combine(root, "main.py");
             string installScript = Path.Combine(root, "scripts", "install_buddy.ps1");
 
@@ -26,10 +27,10 @@ namespace BuddyAI
                 return;
             }
 
-            if (!File.Exists(pythonw))
+            if (!File.Exists(pythonw) || !File.Exists(setupDone))
             {
                 DialogResult choice = MessageBox.Show(
-                    "Welcome to Buddy AI!\n\nBuddy needs to run a quick one-time setup to prepare its local assistant environment. Start setup now?",
+                    "Welcome to Buddy AI!\n\nBuddy needs to finish setting up before it can start. This downloads what it needs and can take several minutes. Start setup now?",
                     "Buddy AI Setup",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Information

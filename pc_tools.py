@@ -177,8 +177,10 @@ TOOLS = [
     _fn("list_folder", "List the files and subfolders in a folder on this PC.", {"path": _S}, ["path"]),
     _fn("read_file", "Read a text, code, PDF or Word file on this PC. Long files come in parts; pass start_line to continue.",
         {"path": _S, "start_line": {"type": "integer"}}, ["path"]),
-    _fn("write_file", "Create or overwrite a file on this PC with the given text content (creates parent folders automatically).",
-        {"path": _S, "content": _S}, ["path", "content"]),
+    _fn("write_file", "Create a file on this PC, or replace everything in an existing one, with the given text (creates parent folders "
+        "automatically). To add to a file, use append_text.", {"path": _S, "content": _S}, ["path", "content"]),
+    _fn("append_text", "Add new lines at the end of an existing text file and keep everything already in it. text holds only the new lines.",
+        {"path": _S, "text": _S}, ["path", "text"]),
     _fn("set_value", "Change one setting in a .json, .ini, .cfg, .conf, .env, .toml or .yaml file and leave the rest as it is. For nested JSON use "
         "dots in the key, such as backup.keep.", {"path": _S, "key": _S, "value": _S}, ["path", "key", "value"]),
     _fn("edit_file", "Replace an exact piece of text in a file on this PC with new text. If path is a folder or a wildcard such as "
@@ -187,6 +189,8 @@ TOOLS = [
     _fn("move_path", "Move or rename a file or folder on this PC. The source may use a wildcard such as C:\\folder\\*.log to move "
         "several files into a destination folder, which is created if needed.",
         {"source": _S, "destination": _S}, ["source", "destination"]),
+    _fn("copy_path", "Copy a file on this PC and keep the original. The source may use a wildcard such as C:\\folder\\*.log to copy "
+        "several files into a destination folder.", {"source": _S, "destination": _S}, ["source", "destination"]),
     _fn("delete_path", "Delete a file on this PC. The path may use a wildcard such as C:\\folder\\*.tmp to delete "
         "only the files that match.", {"path": _S}, ["path"]),
     _fn("find_files", "Find files or folders by name (wildcards allowed, e.g. *.py or *report*) under a folder, "
@@ -460,7 +464,9 @@ def describe(name: str, args: dict) -> str:
         "write_file": f"Writing {short}",
         "edit_file": f"Editing {short}",
         "set_value": f"Changing {args.get('key', 'a setting')} in {short}",
+        "append_text": f"Adding to {short}",
         "move_path": f"Moving {short}",
+        "copy_path": f"Copying {short}",
         "delete_path": f"Deleting {short}",
         "find_files": f"Finding {args.get('name', '')}",
         "search_text": f"Searching files for \u201c{args.get('query', '')}\u201d",
@@ -598,6 +604,60 @@ def write_file(path: str, content: str) -> str:
         return f"Verification failed after writing {p}."
     gate.undo_mgr.record_post_state(op_id, p)
     return f"Verified {len(content):,} characters written to {p}.{_syntax_note(p, content)}"
+
+
+_warned_overwrites: set[str] = set()
+
+
+def _overwrite_refusal(name: str, args: dict) -> str:
+    """Asked to add one line, small models often replace the whole file with it. The first such write is refused.
+
+    Only a write that drops most of the existing lines counts. Asking again goes through, after the user's approval.
+    """
+    if name != "write_file":
+        return ""
+    p, new = _path(str(args.get("path") or ".")), str(args.get("content") or "")
+    try:
+        if not p.is_file() or p.stat().st_size > 2_000_000:
+            return ""
+        old = [x.strip() for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+    except (OSError, UnicodeDecodeError):
+        return ""
+    kept = {x.strip() for x in new.splitlines()}
+    lost = sum(x not in kept for x in old)
+    key = str(p.resolve()).lower()
+    if len(old) < 2 or lost * 2 <= len(old) or len(new) * 2 > sum(map(len, old)) or key in _warned_overwrites:
+        _warned_overwrites.discard(key)
+        return ""
+    _warned_overwrites.add(key)
+    return (f"Action withheld, and {p} is unchanged. This would remove {lost} of its {len(old)} lines. To add to the end of the file, use "
+            "append_text. To change part of it, use edit_file. Call write_file again only if the user wants the old text gone.")
+
+
+def append_text(path: str, text: str) -> str:
+    from safety_gate import gate
+    p = _path(path)
+    if not p.is_file():
+        return f"File not found: {p}. {_nearby(p)} Use write_file to create a new file."
+    before = p.read_bytes().decode("utf-8")
+    nl = "\r\n" if "\r\n" in before else "\n"
+    added = str(text).replace("\r\n", "\n").strip("\n")
+    if not added.strip():
+        return "Action withheld. There is no text to add."
+    after = before + (nl if before and not before.endswith("\n") else "") + added.replace("\n", nl) + (nl if before.endswith("\n") or not before else "")
+    problem = _broken_syntax(p, before, after)
+    if problem:
+        return f"Could not add to {p}. The result would not be valid JSON ({problem}), so nothing was changed. Use edit_file or set_value."
+    op_id = gate.undo_mgr.snapshot("append_text", p)
+    try:
+        p.write_bytes(after.encode("utf-8"))
+    except OSError:
+        p.write_bytes(before.encode("utf-8"))
+        raise
+    if p.read_bytes().decode("utf-8") != after:
+        return f"Verification failed after adding to {p}."
+    gate.undo_mgr.record_post_state(op_id, p)
+    return f"Verified. Added {len(added.splitlines())} line(s) to the end of {p}, and the rest is unchanged.{_syntax_note(p, after)}"
 
 
 def _broken_syntax(p: Path, before: str, after: str) -> str:
@@ -757,6 +817,34 @@ def move_path(source: str, destination: str) -> str:
         return f"Could not verify move from {src} to {moved}."
     gate.undo_mgr.record_post_state(op_id, src, dst)
     return f"Verified move from {src} to {moved}."
+
+
+def copy_path(source: str, destination: str) -> str:
+    from safety_gate import gate
+    src, dst = _path(source), _path(destination)
+    several = _matches(src)
+    if several is not None:
+        if not several:
+            return f"Not found: {src}. {_nearby(src)}"
+        if dst.is_file():
+            return f"Action withheld. {dst} is a file, so it can't hold several files."
+        return "\n".join(copy_path(str(f), str(dst / f.name)) for f in several)
+    if src.is_dir():
+        return f"Action withheld. {src} is a folder. Copy its files with a wildcard such as {src / '*'}."
+    if not src.is_file():
+        return f"Not found: {src}. {_nearby(src)}"
+    as_folder = destination.rstrip().endswith(("/", "\\")) or (src.suffix and not dst.suffix and dst.name != src.stem)
+    if dst.is_dir() or (as_folder and not dst.exists()):
+        dst = dst / src.name
+    if dst.exists() or dst.is_symlink():
+        return f"Action withheld. Destination already exists: {dst}."
+    op_id = gate.undo_mgr.snapshot("copy_path", dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    if not src.is_file() or dst.stat().st_size != src.stat().st_size:
+        return f"Could not verify the copy from {src} to {dst}."
+    gate.undo_mgr.record_post_state(op_id, dst)
+    return f"Verified copy of {src} at {dst}. The original is unchanged."
 
 
 _warned_folders: set[str] = set()
@@ -981,7 +1069,7 @@ def check_build_iteration(session_id: str, addressed_comment_ids: list[str] | No
 
 _RUN = {
     "list_folder": list_folder, "read_file": read_file, "write_file": write_file, "edit_file": edit_file, "set_value": set_value,
-    "move_path": move_path, "delete_path": delete_path, "find_files": find_files, "search_text": search_text,
+    "append_text": append_text, "move_path": move_path, "copy_path": copy_path, "delete_path": delete_path, "find_files": find_files, "search_text": search_text,
     "run_powershell": run_powershell, "open_app_or_url": open_app_or_url,
     "web_search": web_search, "read_webpage": read_webpage,
     "audit_website": audit_website, "verify_backend": verify_backend,
@@ -1031,6 +1119,11 @@ def needs_approval(name: str, args: dict, user_text: str = "") -> str:
         files = _files_containing(_path(str(args.get("path") or ".")), str(args.get("old_text") or ""))
         return (f"Replace \u201c{args.get('old_text', '')}\u201d with \u201c{args.get('new_text', '')}\u201d in {len(files)} files:\n"
                 + "\n".join(str(f) for f in files[:MAX_GROUP_EDIT]))
+    if name == "write_file":
+        p = _path(str((args or {}).get("path") or "."))
+        if p.is_file():
+            return (f"Replace everything in {p} ({p.stat().st_size:,} bytes now) with this text "
+                    f"({len(str(args.get('content') or '').encode('utf-8')):,} bytes):\n{args.get('content') or ''}")
     return f"Confirm {name}:\n{json.dumps(args or {}, ensure_ascii=False, indent=2)}"
 
 
@@ -1052,7 +1145,7 @@ def run(
     prov = provenance if provenance is not None else Provenance.TRUSTED_USER
     tier = classify_risk(name, args)
     t0 = time.perf_counter()
-    refusal = _delete_refusal(name, args)
+    refusal = _delete_refusal(name, args) or _overwrite_refusal(name, args)
     if refusal:
         return refusal                                      # before asking the user to approve it
     action = needs_approval(name, args, user_text)
@@ -1075,7 +1168,7 @@ def run(
         user_text=user_text or ("approved" if approve is not None else ""),
         provenance=prov,
         # Show the files a deletion or a wide edit will touch rather than the raw arguments.
-        approve_cb=((lambda _summary: approve(action)) if name in ("delete_path", "edit_file") else approve) if action else None,
+        approve_cb=((lambda _summary: approve(action)) if name in ("delete_path", "edit_file", "write_file") else approve) if action else None,
         source="workspace",
     )
     if not allowed:

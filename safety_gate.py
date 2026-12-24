@@ -132,7 +132,7 @@ class CaMeLGuard:
 
         # Check if any string argument carries an obvious injected instruction payload
         # when user_text itself didn't explicitly request that target.
-        if tool_name in ("delete_path", "run_powershell", "move_path", "write_file", "edit_file", "set_value"):
+        if tool_name in ("delete_path", "run_powershell", "move_path", "copy_path", "write_file", "append_text", "edit_file", "set_value"):
             cmd_or_path = str(args.get("command") or args.get("path") or args.get("source") or "")
             for pat in INJECTION_PATTERNS:
                 if pat.search(cmd_or_path) and not pat.search(user_text or ""):
@@ -163,7 +163,7 @@ def classify_risk(tool_name: str, args: dict[str, Any] | None = None) -> RiskTie
         return RiskTier.BROWSER_SENSITIVE
     if tool_name.startswith("mcp__"):
         return RiskTier.EXEC
-    if tool_name in ("write_file", "edit_file", "set_value", "move_path"):
+    if tool_name in ("write_file", "append_text", "edit_file", "set_value", "move_path", "copy_path"):
         return RiskTier.WRITE
     return RiskTier.EXEC
 
@@ -481,12 +481,16 @@ def verify_tool_result(tool_name: str, args: dict[str, Any], result: str) -> tup
             p = Path(args["path"])
             if p.exists():
                 return False, f"post-check failed: {p} still exists after delete_path"
-        elif tool_name == "move_path" and args.get("destination"):
+        elif tool_name == "append_text" and args.get("path") and args.get("text"):
+            p = Path(args["path"])
+            if p.is_file() and str(args["text"]).splitlines()[-1] not in p.read_text(encoding="utf-8", errors="ignore"):
+                return False, f"post-check failed: the new text is not in {p}"
+        elif tool_name in ("move_path", "copy_path") and args.get("destination"):
             d = Path(args["destination"])
             if "action withheld" in low:
-                return False, "some files were not moved"
+                return False, f"some files were not {'moved' if tool_name == 'move_path' else 'copied'}"
             if not d.exists():
-                return False, f"post-check failed: destination {d} missing after move_path"
+                return False, f"post-check failed: destination {d} missing after {tool_name}"
     except Exception as e:
         return False, f"post-check exception: {e}"
     return True, "verified"

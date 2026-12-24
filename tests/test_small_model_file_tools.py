@@ -130,3 +130,51 @@ def test_tool_calls_written_as_text():
         assert pc_tools.calls_in_text(text, {"read_file"})[0]["function"]["name"] == "read_file"
     for text in (f"Try this: {call}", call, '{"a": 1}', "{broken \"arguments\"", ""):
         assert pc_tools.calls_in_text(text, {"list_folder"}) == []
+
+
+def test_adding_a_line_keeps_the_rest_and_can_be_undone(tmp_path):
+    from safety_gate import gate
+    f = tmp_path / "todo.txt"
+    for before, after in ((b"a\nb\n", b"a\nb\nc\n"), (b"a\r\nb\r\n", b"a\r\nb\r\nc\r\n"), (b"a\nb", b"a\nb\nc"), (b"", b"c\n"), ("é\n".encode(), "é\nc\n".encode())):
+        f.write_bytes(before)
+        assert "Verified" in pc_tools.append_text(str(f), "c")
+        assert f.read_bytes() == after
+        assert "Undid" in gate.undo_mgr.undo() and f.read_bytes() == before
+    out = pc_tools.run("append_text", {"path": str(f), "text": "d"}, **YES)
+    assert "Verified" in out and verify_tool_result("append_text", {"path": str(f), "text": "d"}, out)[0]
+    assert "not found" in pc_tools.append_text(str(tmp_path / "nope.txt"), "c")
+    (tmp_path / "a.json").write_text('{"a": 1}')
+    assert "nothing was changed" in pc_tools.append_text(str(tmp_path / "a.json"), '"b": 2') and (tmp_path / "a.json").read_text() == '{"a": 1}'
+    assert pc_tools.needs_approval("append_text", {"path": "a.txt", "text": "x"})
+
+
+def test_replacing_a_whole_file_with_one_line_is_refused_once(tmp_path):
+    f = tmp_path / "todo.txt"
+    f.write_text("call Ann\ncall Bo\ncall Cy\n", encoding="utf-8")
+    args = {"path": str(f), "content": "email Di"}
+    out = pc_tools.run("write_file", args, **YES)
+    assert "append_text" in out and not verify_tool_result("write_file", args, out)[0] and f.read_text().startswith("call Ann")
+    asked = []
+    pc_tools.run("write_file", args, approve=lambda s: asked.append(s) or True, user_text="replace it")
+    assert f.read_text() == "email Di" and "Replace everything" in asked[0]
+
+
+def test_ordinary_rewrites_are_not_held_up(tmp_path):
+    f = tmp_path / "a.txt"
+    for old, new in (("one\ntwo\nthree\n", "one\ntwo\n"), ("v1", "v2"), ("short a\nshort b\n", "A completely different and longer text.\n" * 3)):
+        f.write_text(old, encoding="utf-8")
+        assert "Verified" in pc_tools.run("write_file", {"path": str(f), "content": new}, **YES)
+
+
+def test_copying_keeps_the_original_and_never_overwrites(tmp_path):
+    from safety_gate import gate
+    _files(tmp_path, "report.txt", "a.log", "b.log")
+    args = {"source": str(tmp_path / "report.txt"), "destination": str(tmp_path / "report-backup.txt")}
+    out = pc_tools.run("copy_path", args, **YES)
+    assert verify_tool_result("copy_path", args, out)[0] and (tmp_path / "report.txt").read_text() == (tmp_path / "report-backup.txt").read_text()
+    assert "already exists" in pc_tools.copy_path(args["source"], args["destination"])
+    assert "Undid" in gate.undo_mgr.undo() and (tmp_path / "report.txt").is_file() and not (tmp_path / "report-backup.txt").exists()
+    pc_tools.run("copy_path", {"source": str(tmp_path / "*.log"), "destination": str(tmp_path / "old")}, **YES)
+    assert sorted(p.name for p in (tmp_path / "old").iterdir()) == ["a.log", "b.log"] and (tmp_path / "a.log").is_file()
+    assert "is a folder" in pc_tools.copy_path(str(tmp_path / "old"), str(tmp_path / "new"))
+    assert pc_tools.needs_approval("copy_path", args)

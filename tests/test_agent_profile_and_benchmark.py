@@ -102,7 +102,7 @@ def test_checkers_catch_collateral_damage(tmp_path):
 
 def test_splits_share_no_task():
     splits = {s: {n for n, (x, _f) in T.TASKS.items() if x == s} for s in ("train", "heldout")}
-    assert len(splits["train"]) == 12 and len(splits["heldout"]) == 8 and not splits["train"] & splits["heldout"]
+    assert len(splits["train"]) == 14 and len(splits["heldout"]) == 6 and not splits["train"] & splits["heldout"]
 
 
 @pytest.mark.parametrize("values", [

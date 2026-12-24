@@ -13,6 +13,24 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
+# The setup window closes by itself, so a failure must leave a log and say what to do.
+$SetupLog = Join-Path $Root "logs\setup.log"
+$SetupDone = Join-Path $Root ".venv\setup-complete"
+try {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $SetupLog) -Force | Out-Null
+    Start-Transcript -LiteralPath $SetupLog -Force | Out-Null
+} catch {}
+trap {
+    Write-Host "`nSetup failed: $_" -ForegroundColor Red
+    try { Stop-Transcript | Out-Null } catch {}
+    if ($NonInteractive -and -not $NoLaunch) {
+        $text = "Buddy setup did not finish.`n`n$_`n`nCheck your internet connection, then open Buddy AI to try again. Details: $SetupLog"
+        try { (New-Object -ComObject WScript.Shell).Popup($text, 120, "Buddy AI Setup", 48) | Out-Null } catch {}
+    }
+    break      # passes the error on, so the exit code is not 0
+}
+if (Test-Path -LiteralPath $SetupDone) { Remove-Item -LiteralPath $SetupDone -Force }
+
 function Step($msg) {
     Write-Host "`n==> $msg" -ForegroundColor Cyan
 }
@@ -121,6 +139,15 @@ if (-not $NoPersistentSettings) {
             foreach ($p in $old.previous.PSObject.Properties) { $previous[$p.Name] = $p.Value }
             foreach ($p in $old.applied.PSObject.Properties) { $applied[$p.Name] = $p.Value }
         } catch { $previous = @{}; $applied = @{} }
+    }
+    # A value the user or another program chose stays. Other apps share this Ollama.
+    foreach ($k in @($flags.Keys)) {
+        $current = [Environment]::GetEnvironmentVariable($k, "User")
+        if ($current -and $current -ne $flags[$k] -and $current -ne $applied[$k]) {
+            Write-Host "Keeping your own $k = $current" -ForegroundColor Gray
+            $flags.Remove($k); $previous.Remove($k); $applied.Remove($k)
+            Set-Item -Path "env:$k" -Value $current
+        }
     }
     foreach ($k in $flags.Keys) {
         if (-not $previous.ContainsKey($k)) { $previous[$k] = [Environment]::GetEnvironmentVariable($k, "User") }
@@ -292,6 +319,9 @@ foreach ($lnkPath in $targets) {
 }
 }
 
+# The launcher offers to run setup again until this file exists.
+Set-Content -LiteralPath $SetupDone -Value "ok" -Encoding ASCII
+
 # 7. Launch Buddy (first-run popup benchmarks PC and recommends the best fast model)
 Step "Launching Buddy..."
 if (-not $NoLaunch) {
@@ -305,3 +335,4 @@ if (-not $NoLaunch) {
 } else {
     Write-Host "`nSetup checks completed. Launch was skipped." -ForegroundColor Green
 }
+try { Stop-Transcript | Out-Null } catch {}

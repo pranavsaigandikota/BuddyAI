@@ -35,7 +35,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import tasks as T  # noqa: E402
 
-FILE_TOOLS = frozenset({"list_folder", "read_file", "write_file", "edit_file", "set_value", "move_path", "delete_path", "find_files", "search_text"})
+FILE_TOOLS = frozenset({"list_folder", "read_file", "write_file", "append_text", "edit_file", "set_value", "move_path", "copy_path", "delete_path", "find_files", "search_text"})
 _local = threading.local()
 _jobs = itertools.count(1)
 

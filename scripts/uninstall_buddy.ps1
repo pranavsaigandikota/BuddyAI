@@ -15,9 +15,10 @@ function Info($msg) {
 }
 
 Info "Stopping any running Buddy AI processes..."
+# The trailing backslash keeps neighbours such as BuddyAI_legacy or BuddyAI-backup out of this.
 $targets = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($ResolvedRoot, [System.StringComparison]::OrdinalIgnoreCase)) -or
-    ($_.CommandLine -and $_.CommandLine -match [regex]::Escape($ResolvedRoot) -and $_.Name -match '^(pythonw?|BuddyAI)\.exe$')
+    ($_.ExecutablePath -and $_.ExecutablePath.StartsWith("$ResolvedRoot\", [System.StringComparison]::OrdinalIgnoreCase)) -or
+    ($_.CommandLine -and $_.CommandLine -match [regex]::Escape("$ResolvedRoot\") -and $_.Name -match '^(pythonw?|BuddyAI)\.exe$')
 }
 foreach ($proc in $targets) {
     if ($proc.ProcessId -ne $PID) {
@@ -30,6 +31,7 @@ Info "Removing Desktop and Start Menu shortcuts..."
 $shortcutPaths = @(
     (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Buddy.lnk"),
     (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Buddy AI.lnk"),
+    (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "BuddyAI.lnk"),
     "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Buddy.lnk",
     "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Buddy AI.lnk",
     "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Buddy AI"

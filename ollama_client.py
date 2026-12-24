@@ -557,7 +557,8 @@ class OllamaClient:
         try:
             for attempt in range(3):
                 try:
-                    r = await self._client.post("/api/chat", json=self._payload(messages, tools, options, False, fmt))
+                    body = self._payload(messages, tools, options, False, fmt)
+                    r = await self._client.post("/api/chat", json=body)
                 except (httpx.ConnectError, httpx.TimeoutException) as conn_err:
                     if attempt == 0:
                         try:
@@ -606,6 +607,7 @@ class OllamaClient:
                         pass
                     raise OllamaError(_friendly_http_error(r.status_code, err))
                 data = r.json()
+                await asyncio.to_thread(fitter.finished, active_model, data, body.get("options"))
                 try:
                     import auto_runtime
 

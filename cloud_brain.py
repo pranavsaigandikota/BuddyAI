@@ -263,7 +263,7 @@ def _local_stream(body: dict) -> Iterator[dict]:
             again = fitter.failed(model, str(e))
             if started or not again or attempt == 2:
                 raise e if isinstance(e, ReplyError) else ReplyError(str(e)) from e
-            log.warning("the engine stopped (%s); trying again", e)
+            log.warning("the engine did not answer (%s); trying again", e)
 
 
 def _local_once(body: dict) -> Iterator[dict]:

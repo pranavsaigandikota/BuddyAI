@@ -53,6 +53,26 @@ def test_a_crash_with_room_to_spare_is_retried_the_normal_way_first():
     assert f.failed("m", RESET) and f.options("m") == {"num_gpu": 0}
 
 
+@pytest.mark.parametrize("room", [{"need": 6, "gpu": 14, "ram": 30}, {"need": 6, "gpu": 1, "ram": 30}])
+def test_dropped_connections_are_not_mistaken_for_crashes(room):
+    f, clock, notes = make(room=room)
+    f.finished("m", {**reply(100), "load_duration": 4_000_000_000})
+    for _ in range(5):                              # Ollama reused a closed connection; the model stayed in memory
+        clock.now += 20
+        assert f.failed("m", RESET) and f.options("m") == {}
+        f.finished("m", {**reply(100, n=3), "load_duration": 10_000_000})
+    assert notes == [] and not f.report()
+
+
+def test_an_engine_that_really_restarts_twice_is_still_moved():
+    f, clock, notes = make()
+    f.finished("m", {**reply(100), "load_duration": 4_000_000_000})
+    assert f.failed("m", RESET) and f.options("m") == {}
+    f.finished("m", {**reply(100), "load_duration": 4_000_000_000})     # it had to load again: a real crash
+    clock.now += 20
+    assert f.failed("m", RESET) and f.options("m") == {"num_gpu": 0} and notes[0][0] == "fit_cpu"
+
+
 def test_it_does_not_move_a_model_that_would_not_fit_in_memory():
     f, _clock, notes = make(room={"need": 14, "gpu": 1, "ram": 6})
     assert not f.failed("big", RESET)

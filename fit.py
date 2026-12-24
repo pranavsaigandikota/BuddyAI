@@ -26,6 +26,7 @@ log = logging.getLogger("jarvis.fit")
 TRIAL_S = 600.0            # how long a switch lasts before the normal placement gets another chance
 CRASH_WINDOW_S = 180.0     # a second crash within this time means a plain retry did not help
 SLOW_TOK_S = 5.0           # slower than most people read
+STILL_LOADED_S = 0.25      # a retry that loads faster than this found the model still in memory (a real reload takes seconds)
 FASTER = 1.2               # a switch must be clearly faster to stay
 CPU = {"num_gpu": 0}
 
@@ -92,7 +93,7 @@ class Fitter:
         self._state: dict[str, dict[str, Any]] = {}
 
     def _get(self, model: str) -> dict[str, Any]:
-        return self._state.setdefault(model.lower().removesuffix(":latest"), {"cpu_until": 0.0, "settled_until": 0.0, "crash": -1e9, "speed": {}, "pin": None})
+        return self._state.setdefault(model.lower().removesuffix(":latest"), {"cpu_until": 0.0, "settled_until": 0.0, "crash": -1e9, "speed": {}, "pin": None, "worked": False})
 
     def options(self, model: str) -> dict[str, int]:
         """Extra Ollama options for a request to ``model``. Normally empty."""
@@ -134,7 +135,7 @@ class Fitter:
         if room.get("ram", 0) < room.get("need", 0):
             self._record("fit_no_room", f"{model}: {why}. It needs {room['need']:.1f} GB of memory and {room['ram']:.1f} GB is free.", False)
             return False
-        s["cpu_until"] = self._clock() + TRIAL_S
+        s.update(cpu_until=self._clock() + TRIAL_S, worked=False)
         self._record("fit_cpu", f"{model}: {why}. Running it without the graphics card for now.", True)
         log.warning("%s: %s; leaving the graphics card alone for %.0f min", model, why, TRIAL_S / 60)
         return True
@@ -155,6 +156,8 @@ class Fitter:
             repeat = now - s["crash"] < CRASH_WINDOW_S
             s["crash"] = now
             if not repeat:
+                if s["worked"]:
+                    return True                 # often only a dropped connection; ``finished`` tells the two apart
                 try:
                     room = self._room(model)
                     if room.get("gpu", 0) >= room.get("need", 0):
@@ -165,6 +168,14 @@ class Fitter:
 
     def finished(self, model: str, chunk: dict, options: dict | None = None) -> None:
         """Learn from the last chunk of a reply."""
+        with self._lock:
+            s = self._get(model)
+            s["worked"] = s["worked"] or (options or {}).get("num_gpu") != 0
+            load = chunk.get("load_duration")
+            if load is not None and load / 1e9 < STILL_LOADED_S:
+                # Ollama sometimes reuses a connection its engine has just closed, and that request fails at once.
+                # The model is still in memory, so the engine never stopped and this must not count as a crash.
+                s["crash"] = -1e9
         count, ns = int(chunk.get("eval_count") or 0), int(chunk.get("eval_duration") or 0)
         if count < 8 or ns <= 0:
             return                              # too short to say anything about speed

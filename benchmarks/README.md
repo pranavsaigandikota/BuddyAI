@@ -14,9 +14,11 @@ ollama pull qwen2.5:3b
 
 The first run takes about a minute on a GPU. The second leaves the GPU out and uses four CPU threads. It adds a small `buddy-cpu4-...` model entry to Ollama, which you can remove with `ollama rm`. Add `--out result.json` to save every answer and tool call.
 
-## Two versions of the tasks
+## Versions of the tasks
 
-The code now contains **version 2**: 20 kinds of task. The 12 from version 1 are all for practice ("train"), because we have studied them. Eight new ones ("heldout") decide whether something really improved. Scores from the two versions cannot be compared.
+Version 2 has 20 kinds of task. The 12 from version 1 are all for practice ("train"), because we have studied them. Eight new ones ("heldout") decide whether something really improved.
+
+The code now contains **version 3**. It has the same 20 tasks, but adding a line and copying a file moved to practice after we fixed Buddy's failures on them. That leaves six held out. Scores from different versions cannot be compared.
 
 [Self-fitting](../docs/SELF_FITTING.md#what-we-found) uses version 2. Everything below was measured with version 1.
 

@@ -33,6 +33,8 @@ function Invoke-WebRequest { return "ok" }
     assert result.returncode != 0
     assert "Python environment creation failed (exit code 23)" in result.stdout + result.stderr
     assert "Setup checks completed" not in result.stdout
+    assert "exit code 23" in (tmp_path / "logs/setup.log").read_text(encoding="utf-8", errors="replace")
+    assert not (tmp_path / ".venv/setup-complete").exists()
 
 
 def _app(tmp_path):
@@ -98,3 +100,21 @@ def test_uninstall_restores_ollama_settings_it_changed(tmp_path):
             for name in names:
                 if read(name) is not None:
                     winreg.DeleteValue(key, name)
+
+
+def test_uninstall_stops_buddy_but_not_a_neighbouring_folder(tmp_path):
+    app, neighbour = _app(tmp_path), tmp_path / "BuddyAI_legacy"
+    neighbour.mkdir()
+    ping = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/PING.EXE"
+    running = []
+    try:
+        for folder in (app, neighbour):
+            exe = shutil.copy(ping, folder / "stand-in.exe")
+            running.append(subprocess.Popen([str(exe), "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL))
+        _uninstall(app)
+        assert running[0].wait(timeout=5) is not None
+        assert running[1].poll() is None
+    finally:
+        for p in running:
+            p.kill()
+            p.wait()

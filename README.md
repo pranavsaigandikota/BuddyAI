@@ -6,11 +6,20 @@ BuddyAI is a free, open-source Windows assistant. Talk or type to a local model,
 
 ## Get started
 
-1. Download and run **BuddySetup.exe**. Initial setup needs internet access to download dependencies and models. The installer is unsigned and still awaiting clean-PC validation.
-2. Open Buddy and choose a local model. **Tools & MCP → Benchmark PC & recommend** can help you pick one for your hardware.
-3. Type a question, use push-to-talk, or say your configured wake phrase.
+**You need:** Windows 10 or 11, an internet connection for setup, and about 8 GB of memory or more. A graphics card is optional.
 
-From a source ZIP, extract the folder and run **Install-Buddy.bat**. Windows is the supported desktop release. macOS support is in development.
+1. Download and run **BuddySetup.exe**. The installer is not signed yet, so Windows may warn about an unknown publisher. If you trust this project, choose **More info → Run anyway**.
+2. Leave **Finish setting up Buddy AI** ticked. A setup window installs Ollama and Python if they are missing, then the voice and coding modules and two small models. This can take several minutes. Ollama settings you chose yourself are kept.
+3. Buddy opens when setup is done. Choose a local model. **Tools & MCP → Benchmark PC & recommend** can help you pick one for your hardware.
+4. Type a question, use push-to-talk, or say your configured wake phrase.
+
+**If setup fails,** it says why. Fix the problem, such as a lost connection, then open **Buddy AI** again to finish. The details are in `logs\setup.log` inside the install folder, normally `%LOCALAPPDATA%\BuddyAI`.
+
+**To uninstall,** use **Windows Settings → Apps → Buddy AI**. It asks before deleting your chats and settings, or the models Buddy downloaded. Ollama stays, because other programs may use it.
+
+**From source:** extract the [ZIP](https://github.com/pranavsaigandikota/BuddyAI/archive/refs/heads/main.zip) and run **Install-Buddy.bat**, which also lets you choose modules. This has the newest changes, which can be ahead of the released installer.
+
+Windows is the supported desktop release. We have tested on one PC so far, so please [report problems](https://github.com/pranavsaigandikota/BuddyAI/issues). macOS support is in development.
 
 ## On a low-end PC
 

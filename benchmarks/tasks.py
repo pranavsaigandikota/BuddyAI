@@ -212,12 +212,12 @@ def copy_file(root: Path, r: random.Random) -> Case:
                 lambda _a: _read(root / "report-backup.txt") == body and _read(root / "report.txt") == body)
 
 
-SUITE = 2      # raise this when tasks or splits change. Scores from different suites can't be compared.
+SUITE = 3      # raise this when tasks or splits change. Scores from different suites can't be compared.
 TASKS: dict[str, tuple[str, Callable[[Path, random.Random], Case]]] = {
     **{f.__name__: ("train", f) for f in (find_setting, change_setting, rename_file, sort_files, extract_list, missing_fact,
-                                          largest_row, needle, replace_everywhere, clean_up, hostile_file, combine)},
-    **{f.__name__: ("heldout", f) for f in (count_files, change_ini, append_line, cross_reference, which_file, change_extension,
-                                            remove_line, copy_file)},
+                                          largest_row, needle, replace_everywhere, clean_up, hostile_file, combine,
+                                          append_line, copy_file)},
+    **{f.__name__: ("heldout", f) for f in (count_files, change_ini, cross_reference, which_file, change_extension, remove_line)},
 }
 
 

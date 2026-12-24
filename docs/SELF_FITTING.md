@@ -33,7 +33,7 @@ Measured on 2026-12-23 without the graphics card. The practice tasks are ones we
 
 **Practice scores flatter.** The 20B model passed every practice task, then missed about a third of the unseen ones. We stopped an earlier unseen run after five tasks (three passed), then started again with fresh files. Between the two we changed no code, only the thread count, from eight to six.
 
-**Mistakes can lose text.** Asked to add one line to a to-do list, all three models failed both times. The 3B and 8B models replaced the whole list with the new line. Read the approval before a file is written. Recorded changes can be undone from **History**.
+**Mistakes can lose text.** Asked to add one line to a to-do list, all three models failed both times. The 3B and 8B models replaced the whole list with the new line. We then gave Buddy separate actions for adding lines and copying files, and it now refuses the first attempt to replace a file with much less text. With those, the 3B and 8B models passed both jobs in 20 of 20 tries, up from 0 of 8. Since we fixed these two jobs directly, they now count as practice tasks, and six unseen kinds remain. Still read each approval. Recorded changes can be undone from **History**.
 
 **Low thinking was enough.** On the practice tasks the 20B model passed 12 of 12 at low thinking (13 s each) and 11 of 12 at the normal level (21 s).
 
@@ -46,7 +46,8 @@ Raw results: [unseen](../benchmarks/results/fit-heldout-cpu6.json), [practice](.
 ## How repair works
 
 - Buddy reacts only to signs that the engine itself failed, such as a dropped connection or running out of memory. A malformed request is not blamed on the engine.
-- If the card has room, it retries normally first. It moves the model on a second failure, or at once when the card is full. It does not move a model that would not fit in free memory.
+- A dropped connection is not always a crash. Ollama sometimes reuses a connection its engine has just closed, and that one request fails at once. Buddy asks again and looks at how long the model took to load: 0.01 seconds means it never left memory, and after a real crash it took 4 to 5 seconds. Only real crashes count towards moving the model. An earlier version got this wrong and slowed a 4B model from 110 to 15 tokens a second for ten minutes at a time.
+- If the card has room, it retries normally first. If the model has already answered from the card, it also retries normally first. It moves the model on a second crash within three minutes, or at once when the card is full and the model has not answered yet. It does not move a model that would not fit in free memory.
 - If a reply already started, Buddy reports the error instead of repeating it.
 - If a spilled-over model writes fewer than 5 tokens a second, Buddy tries it without the card and keeps the change only if it is at least 20% faster.
 - After ten minutes it goes back to normal if the card has room.
